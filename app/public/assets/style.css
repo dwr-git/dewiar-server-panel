@@ -1347,6 +1347,9 @@ main:has(> .screen) { min-width: 0; }
 .ai-mode summary b { font-weight: 600; }
 .ai-mode-services summary { color: var(--accent); }
 .ai-mode-most summary { color: var(--warn); box-shadow: var(--up), inset 0 0 0 1.5px var(--warn); }
+.ai-mode-all summary { color: var(--bad); box-shadow: var(--up), inset 0 0 0 1.5px var(--bad); }
+.ai-mode-text p.ai-mode-warn { padding: 8px 12px; border-radius: 10px; background: var(--warn-bg); color: var(--warn); }
+.ai-mode-list { max-height: max(320px, calc(100vh - 300px)); overflow: auto; }
 .ai-mode-list { position: absolute; left: 0; top: calc(100% + 8px); z-index: 6; width: min(540px, 100%); padding: 10px; background: var(--bg); border-radius: 16px; box-shadow: var(--up); }
 .ai-mode-item { display: flex; align-items: flex-start; gap: 12px; margin: 0; padding: 12px; border-radius: 12px; }
 .ai-mode-item + .ai-mode-item { border-top: 1px solid var(--line); border-radius: 0; }

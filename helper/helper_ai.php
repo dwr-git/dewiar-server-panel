@@ -842,7 +842,7 @@ const AI_GUARD_RE = '~^/(etc/(passwd|shadow|gshadow|group|sudoers|ssh|cron|anacr
     . '|root/\.|home/[^/]+/\.|boot|dev|proc|sys|bin|sbin|lib(32|64)?|usr/(bin|sbin|lib|libexec|local/s?bin|local/lib)|opt/dewiar|var/spool/cron|var/lib/dewiar)~';
 // Файлы, запись в которые равна запуску кода: сценарии сайтов и оболочки
 const AI_CODE_RE = '~(\.(php\d?|phtml|phar|cgi|pl|py|rb|sh|bash|js|mjs|cjs|htaccess|service|timer)|\.user\.ini|authorized_keys|/\.ssh(/.*)?|/\.git/hooks/.*)$~i';
-const AI_MODES = ['ask' => 0, 'services' => 1, 'most' => 2];
+const AI_MODES = ['ask' => 0, 'services' => 1, 'most' => 2, 'all' => 3];
 
 /**
  * Разбирает команду на части. Возвращает список частей: ['argv' => [...], 'raw' => текст до перенаправления, 'out' => [пути перенаправления вывода]],
@@ -1119,6 +1119,105 @@ function ai_scope(string $cmd): array
     return [$need <= 1 ? 'services' : 'most', ''];
 }
 
+/**
+ * То, что спрашивается даже в режиме «Всё без вопроса»: после такой команды сервер не вернуть или в него не войти.
+ * Возвращает причину или пустую строку. Проверка идёт по тексту команды, поэтому хитро составленную команду она не поймает:
+ * это страховка от ошибки модели и от простого подложенного указания, а не непробиваемая защита.
+ */
+function ai_fatal(string $cmd): string
+{
+    $c = ' ' . $cmd . ' ';
+    if (preg_match('~\b(mkfs(\.\w+)?|wipefs|sfdisk|fdisk|parted|blkdiscard|shred|cryptsetup|lvremove|vgremove|pvremove)\b|\bdd\b[^|;&]*\bof=/dev/|>\s*/dev/(sd|nvme|vd|xvd|mmcblk|md|dm-)~i', $c)) {
+        return 'команда стирает диск или раздел';
+    }
+    if (preg_match('~\b(shutdown|poweroff|halt|reboot)\b|\binit\s+[06]\b|\bsystemctl\s+(poweroff|halt|reboot|kexec|rescue|emergency)~i', $c)) {
+        return 'команда выключает или перезагружает сервер';
+    }
+    if (preg_match('~\b(systemctl|service)\b[^|;&]*\b(stop|disable|mask|kill)\b[^|;&]*\b(ssh|sshd|dewiar-panel)\b|\bservice\s+(ssh|sshd|dewiar-panel)\s+stop|\b(pkill|killall|kill)\b[^|;&]*(sshd|dewiar)~i', $c)
+        || preg_match('~\bufw\s+(--force\s+)?(enable|reset|default\s+(deny|reject)|deny|reject|delete)\b|\b(ip6?tables|nft)\b[^|;&]*(\s-F\b|--flush|\bflush\b|-P\s+(INPUT|OUTPUT)|-j\s+(DROP|REJECT)|-D\s)|\bfirewall-cmd\b|\bifdown\b|\bip\s+(link|addr|route)\s[^|;&]*\b(down|del|flush)\b|\bnmcli\b[^|;&]*\b(down|delete)\b~i', $c)
+        || stripos($c, 'sshd_config') !== false) {
+        return 'после этой команды можно потерять доступ к серверу: SSH, сеть, брандмауэр или сама панель';
+    }
+    if (preg_match('~authorized_keys|\b(passwd|chpasswd|usermod|useradd|adduser|userdel|deluser|visudo|gpasswd|chattr)\b|/etc/(sudoers|passwd|shadow|gshadow|group|pam\.d|security)\b|\bchmod\b[^|;&]*(\s[ugoa]*\+[rwx]*s|\s[2467]\d{3}\s)~i', $c)) {
+        return 'команда меняет пользователей, пароли, ключи входа или права на запуск от имени root';
+    }
+    if (preg_match('~/opt/dewiar|/etc/dewiar-panel|/usr/local/(lib|sbin)/dewiar|/var/lib/dewiar|\bdewiar-(panel|helper)\b~i', $c)) {
+        return 'команда трогает саму панель или её настройки';
+    }
+    if (preg_match('~\b(curl|wget|fetch)\b[^;&]*\|\s*(sudo\s+)?((ba|z|da|k)?sh|python\d?(\.\d+)?|perl|php\S*|node|ruby)\b|\b((ba|z|da|k)?sh|source|python\d?|perl|php\S*)\s+(-c\s+)?["\']?[<$]\(\s*(curl|wget)~i', $c)) {
+        return 'команда скачивает программу из интернета и сразу запускает её';
+    }
+    if (preg_match('~drop\s+(database|schema)\b|\bmysqladmin\b[^|;&]*\bdrop\b|\bdropdb\b~i', $c)) {
+        return 'команда удаляет базу данных целиком';
+    }
+    if (preg_match('~\bapt(-get)?\b[^|;&]*\b(remove|purge|autoremove)\b[^|;&]*\b(openssh|linux-image|systemd|sudo|libc6|coreutils|bash|nginx|mariadb|mysql|php)|\b(update-grub|grub-install|grub-mkconfig)\b|:\(\)\s*\{~i', $c)) {
+        return 'команда удаляет основу системы или меняет загрузку сервера';
+    }
+    // Удаление, перенос и смена прав целиком для сайта, базы или системного каталога: глубоко внутри сайта можно, сам сайт — с вопросом
+    $parts = ai_split($cmd);
+    foreach (is_array($parts) ? $parts : [['argv' => preg_split('~\s+~', trim($cmd))]] as $p) {
+        $argv = $p['argv'];
+        $prog = basename((string) ($argv[0] ?? ''));
+        if ($prog === 'sudo') {
+            $argv = array_slice($argv, 1);
+            $prog = basename((string) ($argv[0] ?? ''));
+        }
+        $flags = implode(' ', array_filter($argv, function ($a) {
+            return $a !== '' && $a[0] === '-';
+        }));
+        $wide = ($prog === 'rm' && preg_match('~-\w*[rR]|--recursive~', $flags)) || (in_array($prog, ['chmod', 'chown', 'chgrp'], true) && preg_match('~-\w*R|--recursive~', $flags))
+            || $prog === 'mv' || ($prog === 'find' && preg_match('~-delete|-exec~', implode(' ', $argv))) || ($prog === 'rsync' && strpos($flags, '--delete') !== false);
+        if (!$wide) {
+            continue;
+        }
+        if (strpos($flags, '--no-preserve-root') !== false) {
+            return 'команда снимает защиту корня файловой системы';
+        }
+        $targets = array_slice($argv, 1);
+        if ($prog === 'find') { // у find пути идут до первого условия
+            $n = 0;
+            while (isset($targets[$n]) && $targets[$n] !== '' && $targets[$n][0] !== '-') {
+                $n++;
+            }
+            $targets = array_slice($targets, 0, $n);
+        }
+        foreach ($targets as $a) {
+            if ($a === '' || $a[0] === '-' || (in_array($prog, ['chmod', 'chown', 'chgrp'], true) && !preg_match('#^[/~.]#', $a))) { // права и владелец — не путь
+                continue;
+            }
+            if (!is_array($parts) || preg_match('~[$`]~', $a)) {
+                return 'из текста команды не видно, какой каталог она затронет целиком';
+            }
+            $full = rtrim(preg_replace('~/\*+$~', '', ai_full_path('/root', $a)) ?? '', '/');
+            $depth = $full === '' ? 0 : substr_count($full, '/');
+            if (preg_match('#^/(tmp|var/tmp|var/cache|var/log)/.#', $full)) {
+                continue; // временное и журналы: потеря не страшна
+            }
+            if ($depth <= 2 || (preg_match('#^/(var/lib|usr|etc|opt)/#', $full) && $depth <= 3) || (preg_match('#^/var/lib/(docker|mysql|postgresql|containerd)/#', $full) && $depth <= 4)
+                || (preg_match('#^/(var/www|home|srv)/#', $full) && $depth <= 6 && !preg_match('#/(cache|tmp|temp|logs?|sessions?|node_modules|\.cache)(/|$)#i', $full))) {
+                return 'команда затрагивает целиком сайт, базу или системный каталог: ' . ($full === '' ? '/' : $full);
+            }
+        }
+    }
+    return '';
+}
+
+/** Режим, в котором команду можно выполнить без вопроса, с учётом самого свободного. Возвращает [режим или '', причина для более узких режимов]. */
+function ai_scope_any(string $cmd, string $level, string $kind): array
+{
+    if ($kind === 'secret') {
+        return ['', 'команда читает файл с паролями или ключами'];
+    }
+    if (($f = ai_fatal($cmd)) !== '') {
+        return ['', $f];
+    }
+    if ($level === 'confirm') {
+        [$scope, $why] = ai_scope($cmd);
+        return $scope !== '' ? [$scope, ''] : ['all', $why];
+    }
+    return ['all', 'опасная команда'];
+}
+
 /** Проверка пароля администратора панели: общая для включения доступа к серверу и для режима «почти всё без вопроса». Возвращает текст ошибки или ''. */
 function ai_admin_pass(string $login, string $pass): string
 {
@@ -1155,13 +1254,13 @@ function ai_exec(): void
     [$level, $why, $kind] = ai_classify($cmd) + [2 => ''];
     if (!empty($in['dry']) || ($level !== 'read' && empty($in['confirmed']))) {
         // scope — самый узкий режим вопросов, в котором команду можно выполнить без подтверждения; у опасных и читающих пароли его нет
-        [$scope, $scopeWhy] = $level === 'confirm' && $kind !== 'secret' ? ai_scope($cmd) : ['', $level === 'danger' ? 'опасная команда' : 'команда читает файл с паролями или ключами'];
+        [$scope, $scopeWhy] = $level === 'read' ? ['', ''] : ai_scope_any($cmd, $level, $kind);
         echo json_encode(['state' => $level === 'read' ? 'read' : 'confirm', 'level' => $level, 'why' => $why, 'kind' => $kind, 'scope' => $scope, 'scope_why' => $scopeWhy], $json);
         return;
     }
-    $via = preg_match('~^(mode:(services|most)|remembered)$~', (string) ($in['via'] ?? '')) ? (string) $in['via'] : 'confirmed'; // кто разрешил: человек сейчас, человек раньше в диалоге или выбранный им режим
+    $via = preg_match('~^(mode:(services|most|all)|remembered)$~', (string) ($in['via'] ?? '')) ? (string) $in['via'] : 'confirmed'; // кто разрешил: человек сейчас, человек раньше в диалоге или выбранный им режим
     if ($level !== 'read' && strpos($via, 'mode:') === 0) { // режим не доверяем панели на слово: команда должна сама подходить под него
-        [$scope] = $level === 'confirm' && $kind !== 'secret' ? ai_scope($cmd) : [''];
+        [$scope] = ai_scope_any($cmd, $level, $kind);
         if ($scope === '' || AI_MODES[$scope] > AI_MODES[substr($via, 5)]) {
             echo json_encode(['state' => 'confirm', 'level' => $level, 'why' => $why, 'kind' => $kind, 'scope' => $scope, 'scope_why' => 'режим эту команду не пропускает'], $json);
             return;

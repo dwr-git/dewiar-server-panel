@@ -34,7 +34,9 @@ const AI_ASK_MODES = [
     'ask' => ['Спрашивать', 'Без вопроса помощник только читает. Всё, что меняет сервер, ждёт вашей кнопки.'],
     'services' => ['Службы без вопроса', 'Ещё без вопроса: перезапуск, запуск и перечитывание настроек служб. Остальное спрашивается.'],
     'most' => ['Почти всё без вопроса', 'Ещё без вопроса: правка настроек, создание и копирование файлов, права, установка пакетов, остановка служб. Спрашивается то, что не отменить или что уходит наружу: удаление, интернет, базы, сценарии, пользователи, ключи, брандмауэр.'],
+    'all' => ['Всё без вопроса', 'Помощник сам выполняет любые команды, в том числе красные: удаление, интернет, базы, сценарии, составные команды. Спрашивается только то, после чего сервер не вернуть или в него не войти, и чтение файлов с паролями.'],
 ];
+const AI_TIMED_MODES = ['most', 'all']; // включаются паролем, на время и на один диалог
 const AI_MOST_MINUTES = 60; // самый свободный режим выключается сам
 
 /** Режим по умолчанию для новых диалогов этого пользователя. Самый свободный режим по умолчанию не бывает. */
@@ -58,9 +60,9 @@ function ai_chat_mode(array &$chat): string
     if (!isset(AI_ASK_MODES[$mode])) {
         $mode = 'ask';
     }
-    if ($mode === 'most' && (int) ($chat['mode_until'] ?? 0) < time()) {
+    if (in_array($mode, AI_TIMED_MODES, true) && (int) ($chat['mode_until'] ?? 0) < time()) {
+        $chat['mode_expired'] = AI_ASK_MODES[$mode][0]; // покажем один раз, что режим выключился сам
         $mode = $chat['mode'] = ai_mode_default();
-        $chat['mode_expired'] = true; // покажем один раз, что режим выключился сам
         unset($chat['mode_until']);
     }
     return $mode;
@@ -335,11 +337,11 @@ function ai_run(array &$chat, string $cmd, bool $confirmed, bool $remembered = f
         // Режим вопросов диалога: команда идёт без вопроса, если помощник отнёс её к этому режиму или к более узкому
         $mode = ai_chat_mode($chat);
         $scope = (string) ($r['scope'] ?? '');
-        $rank = ['ask' => 0, 'services' => 1, 'most' => 2];
+        $rank = ['ask' => 0, 'services' => 1, 'most' => 2, 'all' => 3];
         if (!$confirmed && $auto === '' && $mode !== 'ask' && isset($rank[$scope]) && $rank[$scope] <= $rank[$mode]) {
             return ai_run($chat, $cmd, true, false, $mode);
         }
-        $note = $mode === 'ask' || $r['level'] === 'danger' ? '' : 'Режим «' . AI_ASK_MODES[$mode][0] . '» эту команду не пропускает: ' . ((string) ($r['scope_why'] ?? '') !== '' ? (string) $r['scope_why'] : (isset(AI_ASK_MODES[$scope]) ? 'без вопроса она идёт только в режиме «' . AI_ASK_MODES[$scope][0] . '»' : 'она шире режима')) . '.';
+        $note = $mode === 'ask' ? '' : 'Режим «' . AI_ASK_MODES[$mode][0] . '» эту команду не пропускает: ' . ((string) ($r['scope_why'] ?? '') !== '' ? (string) $r['scope_why'] : (isset(AI_ASK_MODES[$scope]) ? 'без вопроса она идёт только в режиме «' . AI_ASK_MODES[$scope][0] . '»' : 'она шире режима')) . '.';
         $chat['pending'] = ['cmd' => $cmd, 'level' => $r['level'], 'why' => $r['why'], 'can_remember' => $can, 'mode_note' => $note];
         return ['state' => 'confirm', 'cmd' => $cmd, 'level' => $r['level'], 'why' => $r['why'], 'can_remember' => $can, 'mode_note' => $note];
     }
@@ -525,7 +527,7 @@ function page_ai(): void
         $err = '';
         if (!isset(AI_ASK_MODES[$mode])) {
             $err = 'Неизвестный режим.';
-        } elseif ($mode === 'most') { // самый свободный режим включает только администратор лично, паролем, и на ограниченное время
+        } elseif (in_array($mode, AI_TIMED_MODES, true)) { // свободные режимы включает только администратор лично, паролем, и на ограниченное время
             session_write_close();
             $r = helper(['ai-pass-check'], (string) json_encode(['login' => (string) $_SESSION['user'], 'password' => (string) ($_POST['password'] ?? '')]));
             session_start();
@@ -534,7 +536,7 @@ function page_ai(): void
         if ($err === '') {
             $ch['mode'] = $mode;
             unset($ch['mode_until'], $ch['mode_expired']);
-            if ($mode === 'most') {
+            if (in_array($mode, AI_TIMED_MODES, true)) {
                 $ch['mode_until'] = time() + AI_MOST_MINUTES * 60;
             } else {
                 ai_mode_default($mode); // «спрашивать» и «службы» запоминаются как выбор для новых диалогов
@@ -543,7 +545,7 @@ function page_ai(): void
         }
         audit('ai: режим вопросов', AI_ASK_MODES[$mode][0] ?? $mode, $err === '');
         $_SESSION['flash_chat'] = $err !== '' ? 'Режим не изменён. ' . $err
-            : 'Режим вопросов: «' . AI_ASK_MODES[$mode][0] . '»' . ($mode === 'most' ? ' до ' . date('H:i', (int) $ch['mode_until']) . ', только в этом диалоге.' : '. Он же будет в новых диалогах.');
+            : 'Режим вопросов: «' . AI_ASK_MODES[$mode][0] . '»' . (in_array($mode, AI_TIMED_MODES, true) ? ' до ' . date('H:i', (int) $ch['mode_until']) . ', только в этом диалоге.' : '. Он же будет в новых диалогах.');
         $_SESSION['flash_chat_bad'] = $err !== '';
         header('Location: ?p=ai&c=' . rawurlencode((string) $ch['id']));
         exit;
@@ -595,22 +597,24 @@ function page_ai(): void
         if ($c['exec']) {
             $tmp = $chat ?: ['mode' => ai_mode_default()];
             $mode = ai_chat_mode($tmp);
-            if ($chat && !empty($tmp['mode_expired'])) { // режим «почти всё» истёк: сохраняем возврат и говорим об этом один раз
+            if ($chat && !empty($tmp['mode_expired'])) { // свободный режим истёк: сохраняем возврат и говорим об этом один раз
+                $was = is_string($tmp['mode_expired']) ? $tmp['mode_expired'] : AI_ASK_MODES['most'][0];
                 unset($tmp['mode_expired']);
                 $chat = $tmp;
                 ai_chat_save($chat);
-                echo '<p class="ok-msg">Режим «' . AI_ASK_MODES['most'][0] . '» действовал ' . AI_MOST_MINUTES . ' минут и выключился. Сейчас: «' . AI_ASK_MODES[$mode][0] . '».</p>';
+                echo '<p class="ok-msg">Режим «' . e($was) . '» действовал ' . AI_MOST_MINUTES . ' минут и выключился. Сейчас: «' . AI_ASK_MODES[$mode][0] . '».</p>';
             }
             $modeHtml = '<details class="ai-mode ai-mode-' . $mode . '"><summary class="btn" title="О чём помощник спрашивает, прежде чем выполнить команду">Вопросы: <b>' . mb_strtolower(AI_ASK_MODES[$mode][0])
-                . ($mode === 'most' ? ' до ' . date('H:i', (int) ($tmp['mode_until'] ?? 0)) : '') . '</b></summary><div class="ai-mode-list">';
+                . (in_array($mode, AI_TIMED_MODES, true) ? ' до ' . date('H:i', (int) ($tmp['mode_until'] ?? 0)) : '') . '</b></summary><div class="ai-mode-list">';
             foreach (AI_ASK_MODES as $id => [$name, $about]) {
                 $modeHtml .= '<form method="post" action="?p=ai" class="ai-mode-item' . ($id === $mode ? ' on' : '') . '">' . csrf_field() . '<input type="hidden" name="op" value="chat_mode"><input type="hidden" name="id" value="' . e((string) ($chat['id'] ?? '')) . '">'
                     . '<input type="hidden" name="mode" value="' . $id . '"><div class="ai-mode-text"><b>' . e($name) . '</b>' . ($id === $mode ? ' <span class="badge ok">сейчас</span>' : '') . '<p>' . e($about) . '</p>'
-                    . ($id === 'most' && $id !== $mode ? '<p>Действует ' . AI_MOST_MINUTES . ' минут и только в этом диалоге. Включается паролем, с которым вы входите в панель.</p>'
+                    . ($id === 'all' ? '<p class="ai-mode-warn"><b>Это риск.</b> Помощник читает журналы сайтов, а в них попадает текст от посторонних. По такому подложенному указанию или по своей ошибке модель в этом режиме может удалить данные или запустить чужую программу, и никто её не остановит. Включайте для задачи, за которой следите, и с моделью, которой доверяете.</p>' : '')
+                    . (in_array($id, AI_TIMED_MODES, true) && $id !== $mode ? '<p>Действует ' . AI_MOST_MINUTES . ' минут и только в этом диалоге. Включается паролем, с которым вы входите в панель.</p>'
                         . '<label>Пароль пользователя ' . e((string) $_SESSION['user']) . '<input type="password" name="password" required autocomplete="off"></label>' : '') . '</div>'
-                    . ($id === $mode ? '' : '<button class="btn' . ($id === 'most' ? '' : ' primary') . '" type="submit">Выбрать</button>') . '</form>';
+                    . ($id === $mode ? '' : '<button class="btn' . ($id === 'all' ? ' danger' : (in_array($id, AI_TIMED_MODES, true) ? '' : ' primary')) . '" type="submit">Выбрать</button>') . '</form>';
             }
-            $modeHtml .= '<p class="ai-mode-foot">Красные команды и чтение файлов с паролями спрашиваются всегда, в любом режиме. <a href="?p=help#ai-modes">Подробнее о режимах</a></p></div></details>';
+            $modeHtml .= '<p class="ai-mode-foot">Чтение файлов с паролями спрашивается в любом режиме, а пароли и ключи в выводе команд скрываются до отправки модели. <a href="?p=help#ai-modes">Подробнее о режимах</a></p></div></details>';
         }
         $del = function (string $id, string $label, string $cls, string $ask): string { // кнопка удаления с подтверждением
             return '<form method="post" action="?p=ai" class="ai-del" data-confirm="' . e($ask) . '">' . csrf_field() . '<input type="hidden" name="op" value="' . ($id === '' ? 'chat_del_all' : 'chat_del') . '">'
