@@ -303,6 +303,27 @@ function helper_stream(array $args): void
 
 /* ---------- Сессия и вход ---------- */
 
+/**
+ * Забирает разовое сообщение о результате действия (его кладут перед переадресацией после POST).
+ * При обычном показе страницы сессия уже отпущена, поэтому для удаления сообщения её открываем заново:
+ * иначе оно показывалось бы при каждом заходе.
+ */
+function flash_take(): ?array
+{
+    if (!isset($_SESSION['flash'])) {
+        return null;
+    }
+    $f = $_SESSION['flash'];
+    if (session_status() !== PHP_SESSION_ACTIVE) {
+        @session_start();
+        unset($_SESSION['flash']);
+        session_write_close();
+    } else {
+        unset($_SESSION['flash']);
+    }
+    return is_array($f) ? $f : null;
+}
+
 function session_boot(): void
 {
     $dir = cfg()['data_dir'] . '/sessions';

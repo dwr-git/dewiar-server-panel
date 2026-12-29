@@ -33,7 +33,7 @@ function adopt_probe(string $domain, array $site): array
     $port = $ssl ? 443 : 80;
     $tmp = tempnam(sys_get_temp_dir(), 'dwr-adopt-');
     $cmd = ['curl', '-q', '-s', '-k', '--max-time', '20', '--connect-timeout', '6', '--max-filesize', '5242880', '-A', 'DewiarPanel-Adopt/1.0', '--resolve', "$domain:$port:$ip",
-        '-o', $tmp, '-w', '%{http_code}', ($ssl ? 'https' : 'http') . "://$domain/"];
+        '-o', $tmp, '-w', '%{http_code}', ($ssl ? 'https' : 'http') . "://$domain" . (string) ($site['path'] ?? '/')];
     $p = @proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, '/', ['PATH' => (string) getenv('PATH'), 'LC_ALL' => 'C']);
     $code = 0;
     if (is_resource($p)) {
@@ -212,7 +212,7 @@ function adopt_plan(string $domain): array
     $wwwRedirect = false;
     if ($extra = adopt_nginx_extra($s, $domain, $wwwRedirect)) {
         $plan['warnings'][] = ['key' => 'nginx', 'title' => 'Особые правила nginx не перенесутся: ' . count($extra),
-            'text' => 'В прежних настройках сайта есть правила сверх обычных. Панель создаст настройки заново, без них. Прежний файл сохранится: правила можно будет перенести в редакторе настроек сайта.', 'items' => $extra];
+            'text' => 'В прежних настройках сайта есть правила сверх обычных. Панель создаст настройки заново, без них. Прежний файл сохранится. После перевода особое поведение для отдельных адресов задаётся в «Правила сайта» на странице сайта: такие правила панель не стирает.', 'items' => $extra];
     }
     if ($kind === 'php') {
         $plan['warnings'][] = ['key' => 'php', 'title' => 'Сайт получит свой пул PHP и своего пользователя',
@@ -320,6 +320,31 @@ function adopt_run(string $domain, array $in): void
         $m['php_ver'] = $php['ver'];
     } elseif ($m['type'] === 'proxy') {
         $m['proxy_url'] = preg_match('~^https?://[a-z0-9.\-\[\]:]+~i', (string) $s['backend'], $pm) ? rtrim($pm[0], '/') : '';
+        $m['proxy_gen'] = 2;
+        $m['body_mb'] = 64;
+        // proxy_pass может вести не на адрес, а на имя группы серверов (upstream). Если группа описана в файлах самого сайта,
+        // после перевода этих файлов не станет и имя повиснет: подставляем её единственный адрес или переносим блок целиком.
+        $ups = ngx_upstreams();
+        if (preg_match('~^(https?)://([^/:\s]+)~i', (string) $s['backend'], $um) && isset($ups[$um[2]])) {
+            $u = $ups[$um[2]];
+            $one = count($u['servers']) === 1 && count($u['servers'][0]) === 1 && preg_match('~^[a-z0-9.\-]+(:\d{1,5})?$~i', (string) $u['servers'][0][0]) ? (string) $u['servers'][0][0] : null;
+            if ($one !== null) {
+                $m['proxy_url'] = strtolower($um[1]) . '://' . $one;
+                echo "Приложение было указано именем группы серверов «{$um[2]}»: в новых настройках стоит её адрес $one.\n";
+            } elseif (in_array($u['file'], (array) $s['files'], true)) {
+                foreach ($u['lines'] as $ln) {
+                    if (!preg_match('~^[A-Za-z0-9_.:/=\-\[\] ]{1,200}$~', $ln)) {
+                        fail("Группа серверов «{$um[2]}» записана так, что панель не берётся перенести её без ошибок: $ln. Ничего не изменено.");
+                    }
+                }
+                if (!preg_match('~^[A-Za-z0-9_.\-]{1,100}$~', $um[2]) || !$u['servers']) {
+                    fail("Группу серверов «{$um[2]}» не удалось разобрать. Ничего не изменено.");
+                }
+                $m['upstream'] = ['name' => $um[2], 'lines' => $u['lines']];
+                $m['proxy_url'] = strtolower($um[1]) . '://' . $um[2];
+                echo "Приложение указано группой серверов «{$um[2]}» из " . count($u['servers']) . " адресов: группа перенесена в новые настройки целиком.\n";
+            }
+        }
         if (!preg_match('~^https?://[a-z0-9.\-]+(:\d{1,5})?$~i', $m['proxy_url'])) {
             fail('Не удалось разобрать адрес приложения, на которое nginx передаёт запросы: ' . $s['backend'] . '. Ничего не изменено.');
         }

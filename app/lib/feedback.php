@@ -489,9 +489,8 @@ function page_feedback(): void
             exit;
         }
     }
-    if ($result === null && isset($_SESSION['flash'])) {
-        $result = $_SESSION['flash'];
-        unset($_SESSION['flash']);
+    if ($result === null) {
+        $result = flash_take();
     }
 
     ob_start();

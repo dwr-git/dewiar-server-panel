@@ -38,6 +38,7 @@ require __DIR__ . '/helper_adopt.php';
 require __DIR__ . '/helper_snapauto.php';
 require __DIR__ . '/helper_sandbox.php';
 require __DIR__ . '/helper_guard.php';
+require __DIR__ . '/helper_rules.php';
 require __DIR__ . '/helper_ai.php'; // чтобы клиент MySQL нашёл /root/.my.cnf
 
 const NGINX_BIN  = 'nginx';
@@ -185,6 +186,38 @@ function find_servers(array $nodes, string $file, array &$acc): void
             find_servers($node['c'], $file, $acc);
         }
     }
+}
+
+/**
+ * Группы серверов (upstream) из разобранной конфигурации nginx (после load_sites):
+ * имя → ['file' => файл, 'servers' => [[адрес, параметры…], …], 'lines' => директивы блока].
+ */
+function ngx_upstreams(): array
+{
+    $out = [];
+    $walk = function (array $nodes, string $file) use (&$walk, &$out): void {
+        foreach ($nodes as $n) {
+            if ($n['n'] === 'upstream' && $n['c'] !== null && isset($n['a'][0])) {
+                $servers = [];
+                $lines = [];
+                foreach ($n['c'] as $c) {
+                    if ($c['c'] === null) {
+                        $lines[] = trim($c['n'] . ' ' . implode(' ', $c['a']));
+                        if ($c['n'] === 'server' && isset($c['a'][0])) {
+                            $servers[] = $c['a'];
+                        }
+                    }
+                }
+                $out[$n['a'][0]] = ['file' => $file, 'servers' => $servers, 'lines' => $lines];
+            } elseif ($n['c'] !== null && $n['n'] === 'http') {
+                $walk($n['c'], $file);
+            }
+        }
+    };
+    foreach ((array) ($GLOBALS['NGX'] ?? []) as $file => $nodes) {
+        $walk($nodes, (string) $file);
+    }
+    return $out;
 }
 
 function first_deep(array $nodes, string $name): ?string
@@ -460,7 +493,16 @@ function load_sites(bool $withCerts = true): array
                 }
             }
         }
-        $backend = first_deep($srv[1], 'fastcgi_pass') ?? first_deep($srv[1], 'proxy_pass');
+        // Адрес приложения — тот, куда уходит главная страница (location /). Раньше стоящий location со своим портом
+        // (например, /ws для WebSocket) адресом сайта не считается; первый попавшийся берём, только если в location / его нет.
+        $rootProxy = null;
+        foreach ($srv[1] as $node) {
+            if ($node['n'] === 'location' && $node['c'] !== null && $node['a'] === ['/']) {
+                $rootProxy = first_deep($node['c'], 'proxy_pass');
+                break;
+            }
+        }
+        $backend = first_deep($srv[1], 'fastcgi_pass') ?? $rootProxy ?? first_deep($srv[1], 'proxy_pass');
         $primary = $names[0];
         foreach ($names as $nm) { // основное имя — без www и без маски
             if ($nm[0] !== '*' && strpos($nm, 'www.') !== 0) {
@@ -1106,7 +1148,7 @@ function php_versions(): array
     return array_values($res);
 }
 
-function gen_site_conf(array $m): string
+function gen_site_conf(array $m, ?bool $rules = null): string
 {
     $names = $m['domain'] . ($m['www'] ? ' www.' . $m['domain'] : '');
     $log = "    access_log /var/log/nginx/dewiar-{$m['domain']}.access.log;\n    error_log /var/log/nginx/dewiar-{$m['domain']}.error.log;\n";
@@ -1116,17 +1158,29 @@ function gen_site_conf(array $m): string
             . "    location ~ \\.php\$ {\n        try_files \$uri =404;\n        include fastcgi_params;\n"
             . "        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;\n        fastcgi_pass unix:{$m['sock']};\n    }\n";
     } elseif ($m['type'] === 'proxy') {
-        $body = "    location / {\n        proxy_pass {$m['proxy_url']};\n        proxy_set_header Host \$host;\n"
+        // Сайты-приложения, созданные с версии 0.60.0: потоковые ответы приходят по частям, работает WebSocket, длинные запросы
+        // не обрываются через минуту, загрузка файлов больше 1 МБ. Прежние сайты получают это только кнопкой «Обновить настройки».
+        $v2 = (int) ($m['proxy_gen'] ?? 1) >= 2;
+        $body = "    location / {\n        proxy_pass {$m['proxy_url']};\n" . ($v2 ? "        proxy_http_version 1.1;\n" : '') . "        proxy_set_header Host \$host;\n"
             . "        proxy_set_header X-Real-IP \$remote_addr;\n        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n"
-            . "        proxy_set_header X-Forwarded-Proto \$scheme;\n    }\n";
+            . "        proxy_set_header X-Forwarded-Proto \$scheme;\n"
+            . ($v2 ? "        proxy_set_header Upgrade \$http_upgrade;\n        proxy_set_header Connection \$dewiar_connection;\n        proxy_buffering off;\n"
+                . "        proxy_read_timeout 300s;\n        proxy_send_timeout 300s;\n        client_max_body_size " . max(1, min(4096, (int) ($m['body_mb'] ?? 64))) . "m;\n" : '')
+            . "    }\n";
     } else {
         $body = "    index index.html;\n    location / { try_files \$uri \$uri/ =404; }\n";
     }
     $body .= "    location ~ /\\.(?!well-known) { deny all; }\n";
+    if ($rules ?? is_file(rules_ngx_file($m['domain']))) { // у сайта есть свои правила: при пересоздании настроек они остаются подключёнными
+        $body = '    ' . rules_include_line($m['domain']) . "\n" . $body;
+    }
     if (is_file(widget_ngx_file($m['domain']))) { // у сайта включён ИИ-виджет: сохраняем его адрес при пересоздании настроек
         $body = '    ' . widget_include_line($m['domain']) . "\n" . $body;
     }
     $head = "# Создано Dewiar Server Panel. Сайт: {$m['domain']}\n";
+    if (!empty($m['upstream']['name']) && !empty($m['upstream']['lines'])) { // группа серверов приложения, перенесённая из прежних настроек сайта
+        $head .= "upstream {$m['upstream']['name']} {\n    " . implode(";\n    ", (array) $m['upstream']['lines']) . ";\n}\n";
+    }
     if (empty($m['ssl'])) {
         return $head . "server {\n" . ngx_listen((string) $m['listen80']) . "    server_name $names;\n    root {$m['root']};\n$log$acme$body}\n";
     }
@@ -1261,6 +1315,18 @@ function dns_precheck(string $name): string
 function write_site(array $m): void
 {
     $old = is_file($m['conf']) ? file_get_contents($m['conf']) : null;
+    $site = null;
+    if ($old !== null && $old !== gen_site_conf($m)) {
+        // Файл сейчас будет записан заново. Если владелец правил его руками, правки не должны пропасть без следа:
+        // прежний текст остаётся в истории настроек сайта, откуда его можно посмотреть и вернуть.
+        $site = load_sites(false)[$m['domain']] ?? null;
+        if ($site) {
+            history_snap($m['domain'], $site, 'Состояние до того, как панель записала настройки заново', 'панель');
+        }
+    }
+    if ($m['type'] === 'proxy' && (int) ($m['proxy_gen'] ?? 1) >= 2) {
+        rules_map_ensure();
+    }
     file_put_contents($m['conf'], gen_site_conf($m));
     $err = nginx_test_reload();
     if ($err !== null && strpos($err, '[::]') !== false && !is_file(NO_IPV6)) { // nginx не умеет IPv6: больше его не предлагаем
@@ -1280,6 +1346,9 @@ function write_site(array $m): void
         mkdir(META_DIR, 0700, true);
     }
     file_put_contents(META_DIR . "/{$m['domain']}.json", json_encode($m, JSON_UNESCAPED_SLASHES));
+    if ($site) {
+        history_snap($m['domain'], $site, 'Панель записала настройки сайта заново (включение HTTPS или другое своё действие)', 'панель');
+    }
 }
 
 function pool_text(array $m, string $webUser): string
@@ -1354,6 +1423,8 @@ function site_create_core(array $in): array
         'sock' => SOCK_DIR . "/$domain.sock", 'php_ver' => null, 'proxy_url' => null];
     if ($type === 'proxy') {
         $m['proxy_url'] = (string) ($in['proxy_url'] ?? '');
+        $m['proxy_gen'] = 2;
+        $m['body_mb'] = 64;
         if (!preg_match('~^https?://[a-z0-9.\-]+(:\d{1,5})?$~i', $m['proxy_url'])) {
             fail('Адрес приложения должен выглядеть так: http://127.0.0.1:3000');
         }
@@ -1439,6 +1510,11 @@ function site_delete(string $domain): void
         }
     }
     unlink(META_DIR . "/{$m['domain']}.json");
+    foreach ([rules_ngx_file($m['domain']), RULES_DIR . "/{$m['domain']}.json"] as $rf) { // правила удалённого сайта не должны достаться новому сайту с тем же именем
+        if (is_file($rf)) {
+            unlink($rf);
+        }
+    }
     echo "Сайт {$m['domain']} отключён и убран из nginx.\n";
     echo "Файлы сайта сохранены в {$m['home']}. Удалите их вручную, если они больше не нужны.\n";
     exit(0);
@@ -2058,6 +2134,10 @@ function config_save(string $domain, string $path): void
     if ($old === $new) {
         fail('Изменений нет');
     }
+    $site = load_sites(false)[strtolower($domain)] ?? null;
+    if ($site) {
+        history_snap(strtolower($domain), $site, 'Состояние до изменений', 'панель'); // правка в редакторе тоже попадает в историю настроек
+    }
     if (!is_dir(CONF_BAK)) {
         mkdir(CONF_BAK, 0700, true);
     }
@@ -2080,7 +2160,10 @@ function config_save(string $domain, string $path): void
         }
         fail("Проверка не пройдена, прежний файл возвращён, сайты работают как раньше:\n$err");
     }
-    echo "Сохранено и применено. Прежняя версия файла: $bak\n";
+    if ($site) {
+        history_snap(strtolower($domain), $site, 'Правка в редакторе настроек: ' . basename($path), (string) ($GLOBALS['argv'][4] ?? ''));
+    }
+    echo "Сохранено и применено. Прежняя версия файла: $bak\nВернуться к любому прежнему состоянию можно в «Правила сайта» → «История настроек».\n";
     exit(0);
 }
 
@@ -4753,7 +4836,7 @@ switch ($cmd) {
         echo json_encode(site_config((string) ($argv[2] ?? '')), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         break;
     default:
-        if (!ext_dispatch($cmd, $argv) && !ai_dispatch($cmd) && !widget_dispatch($cmd, $argv) && !tools_dispatch($cmd, $argv) && !screen_dispatch($cmd, $argv) && !snap_dispatch($cmd, $argv) && !checks_dispatch($cmd, $argv) && !nodes_dispatch($cmd, $argv) && !incidents_dispatch($cmd, $argv) && !digest_dispatch($cmd, $argv) && !adopt_dispatch($cmd, $argv) && !snapauto_dispatch($cmd, $argv) && !sandbox_dispatch($cmd, $argv) && !guard_dispatch($cmd, $argv)) {
+        if (!ext_dispatch($cmd, $argv) && !ai_dispatch($cmd) && !widget_dispatch($cmd, $argv) && !tools_dispatch($cmd, $argv) && !screen_dispatch($cmd, $argv) && !snap_dispatch($cmd, $argv) && !checks_dispatch($cmd, $argv) && !nodes_dispatch($cmd, $argv) && !incidents_dispatch($cmd, $argv) && !digest_dispatch($cmd, $argv) && !adopt_dispatch($cmd, $argv) && !snapauto_dispatch($cmd, $argv) && !sandbox_dispatch($cmd, $argv) && !guard_dispatch($cmd, $argv) && !rules_dispatch($cmd, $argv)) {
             fail('Неизвестная команда');
         }
 }

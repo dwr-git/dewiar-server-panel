@@ -1408,3 +1408,57 @@ main:has(> .screen) { min-width: 0; }
   .guard-ep-n { text-align: left; }
   .guard-modes { grid-template-columns: 1fr; }
 }
+
+/* Сайты → Правила сайта и история настроек */
+.rules-back { margin: 0 0 12px; }
+.panel.form.rule-panel { max-width: 860px; }
+.rule-panel label.check { align-items: flex-start; line-height: 1.4; }
+.rule-panel label.check input { flex: 0 0 17px; margin-top: 2px; }
+.rules-lead { max-width: 96ch; line-height: 1.5; }
+.rules-empty { padding: 18px; border-radius: 14px; box-shadow: var(--down); color: var(--muted); }
+.rule { display: flex; gap: 16px; align-items: flex-start; padding: 14px 0; border-top: 1px solid var(--line); }
+.rule.off .rule-main > p, .rule.off .rule-main > b { opacity: .55; }
+.rule-main { flex: 1; min-width: 0; }
+.rule-main p { margin: 4px 0 6px; line-height: 1.45; overflow-wrap: anywhere; }
+.rule-main summary { cursor: pointer; color: var(--muted); font-size: .88rem; }
+.rule-main pre { margin-top: 8px; }
+.rule-acts { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.rule-acts form { margin: 0; }
+.rule-step { border: 0; margin: 14px 0 0; padding: 14px 0 0; border-top: 1px solid var(--line); min-width: 0; }
+.rule-step legend { padding: 0 8px 0 0; font-weight: 600; float: left; width: 100%; margin-bottom: 8px; }
+.rule-step legend + * { clear: both; }
+.rule-row { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.rule-row label { flex: 1 1 200px; min-width: 0; }
+.rule-row label.grow { flex: 3 1 280px; }
+.rule-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 10px; }
+.rule-action { display: block; margin: 0; cursor: pointer; }
+.rule-action input { position: absolute; opacity: 0; }
+.rule-action span { display: block; height: 100%; padding: 12px 14px; border-radius: 14px; box-shadow: var(--up); }
+.rule-action small { display: block; margin-top: 4px; color: var(--muted); font-size: .86rem; line-height: 1.4; font-weight: 400; }
+.rule-action input:checked + span { box-shadow: var(--down), inset 0 0 0 1.5px var(--accent); }
+.rule-action input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.rule-err { margin: 2px 0 8px; color: var(--bad); font-size: .9rem; line-height: 1.4; }
+.rule-preview { margin-top: 16px; padding: 14px 16px; border-radius: 14px; box-shadow: var(--down); }
+.rule-preview p { margin: 4px 0 10px; overflow-wrap: anywhere; }
+.hist { display: grid; grid-template-columns: 110px minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 10px 12px; border-radius: 12px; }
+.hist + .hist, .hist-diff + .hist { border-top: 1px solid var(--line); border-radius: 0; }
+.hist.on { box-shadow: var(--down); border-radius: 12px; border-top-color: transparent; }
+.hist small { display: block; color: var(--muted); font-size: .85rem; }
+.hist-what b { font-weight: 600; overflow-wrap: anywhere; }
+.hist form { margin: 0; }
+.hist-diff { padding: 4px 12px 14px; }
+.hist-file { margin: 12px 0 6px; font-size: .88rem; color: var(--muted); overflow-wrap: anywhere; }
+pre.diff { white-space: pre; overflow-x: auto; font-size: .8rem; line-height: 1.5; }
+.df-add { display: block; background: var(--ok-bg); color: var(--ok); }
+.df-del { display: block; background: var(--bad-bg); color: var(--bad); }
+.df-same { display: block; color: var(--muted); }
+.df-gap { display: block; text-align: center; color: var(--muted); }
+pre.diff span { margin-bottom: -1.5em; }
+@media (max-width: 760px) {
+  .rule { flex-direction: column; }
+  .rule-acts { justify-content: flex-start; }
+  .rule-actions { grid-template-columns: 1fr; }
+  .hist { grid-template-columns: 1fr; gap: 6px; }
+}
+.tune-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 14px; }
+.tune-form label { display: flex; flex-direction: column; gap: 6px; font-weight: 550; max-width: 220px; }

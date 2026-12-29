@@ -256,7 +256,7 @@ function page_site(string $domain): void
         } elseif (($_POST['op'] ?? '') === 'php') {
             $result = helper(['site-php', $domain, (string) ($_POST['php_ver'] ?? '')]);
         } elseif (($_POST['op'] ?? '') === 'save') {
-            $result = helper(['config-save', $domain, (string) ($_POST['file'] ?? '')], (string) ($_POST['content'] ?? ''));
+            $result = helper(['config-save', $domain, (string) ($_POST['file'] ?? ''), (string) ($_SESSION['user'] ?? '')], (string) ($_POST['content'] ?? ''));
         }
     }
     $res = helper_json(['site-config', $domain]);
@@ -276,6 +276,10 @@ function page_site(string $domain): void
         echo '<p class="alert">' . nl2br(e($res['error'] ?? 'Сайт не найден')) . '</p>';
         layout('Сайт ' . $domain, 'domains', (string) ob_get_clean());
         return;
+    }
+    if (can('admin')) {
+        echo '<p class="muted rules-lead">Особое поведение для отдельного адреса (передать приложению, переадресовать, закрыть) удобнее задать в <a href="?p=rules&amp;d=' . e(rawurlencode($domain))
+            . '">«Правила сайта»</a>: там поля с проверкой, и такие правила панель не стирает. Правки, сохранённые на этой странице, попадают в историю настроек: к прежнему состоянию можно вернуться там же.</p>';
     }
     if (!empty($site['managed'])) {
         echo '<section class="panel"><h2>Управление сайтом</h2>';
@@ -506,6 +510,9 @@ function page_site_view(): void
     }
     if (can('manager')) {
         echo '<a class="btn" href="?p=config&amp;d=' . $q . '">Настройки и версия PHP</a>';
+        if (can('admin')) {
+            echo '<a class="btn" href="?p=rules&amp;d=' . $q . '">Правила сайта</a>';
+        }
         if (!$shared && ($site['cert'] || !empty($site['managed'])) && empty($site['wildcard'])) {
             echo action_btn('', 'ssl_issue', $domain, $site['cert'] ? 'Продлить SSL' : 'Включить SSL', 'Сертификат для ' . $domain, 'Будет запрошен сертификат Let\'s Encrypt для ' . $domain . ' и установлен в nginx. Обычно это занимает до минуты.');
         }
