@@ -3968,6 +3968,70 @@ function panel_ui_conf(string $domain, array $opt, string $listen, bool $ssl): s
         . "    client_max_body_size 64m;\n    add_header Strict-Transport-Security \"max-age=15552000\" always;\n    location / {\n$proxy    }\n}\n";
 }
 
+/**
+ * Что нужно, чтобы подключить панель к доменному имени: какую запись создать у регистратора и видна ли она уже.
+ * Ничего не меняет. state: '' (имя не задано), bad, taken, none (записи нет), ok (указывает на этот сервер),
+ * private (адрес домашней сети), other (чужой адрес), unknown (свой внешний адрес определить не удалось).
+ */
+function panel_domain_check(string $domain): array
+{
+    $domain = strtolower(trim($domain));
+    [$lan, $behind] = lan_ip4();
+    $pub = public_ip4();
+    $out = ['domain' => '', 'public_ip' => $pub, 'lan_ip' => (string) ($lan[0] ?? ''), 'behind' => (bool) $behind, 'state' => '', 'ips' => [], 'aaaa' => [],
+        'name' => '', 'zone' => '', 'zone_here' => false, 'zone_same' => false];
+    if ($domain === '') {
+        return $out;
+    }
+    $out['domain'] = $domain;
+    if (!preg_match(DOMAIN_RE, $domain) || $domain[0] === '*' || substr_count($domain, '.') < 1) {
+        return ['state' => 'bad'] + $out;
+    }
+    $sites = site_options()['domains'];
+    // Зона — домен, в записях которого создаётся имя. Если на сервере есть сайт с таким окончанием, это он; иначе два последних слова.
+    $labels = explode('.', $domain);
+    $zone = implode('.', array_slice($labels, -2));
+    foreach ($sites as $s) {
+        $s = (string) $s;
+        if ($s !== $domain && substr($domain, -strlen($s) - 1) === '.' . $s && strlen($s) > strlen($zone)) {
+            $zone = $s;
+        }
+    }
+    $out['zone'] = $zone;
+    $out['name'] = $domain === $zone ? '@' : substr($domain, 0, -strlen($zone) - 1);
+    $out['zone_here'] = in_array($zone, $sites, true);
+    $zoneIps = array_column(@dns_get_record($zone, DNS_A) ?: [], 'ip');
+    $out['zone_same'] = $pub !== '' && in_array($pub, $zoneIps, true);
+    if ($pub === '' && $zoneIps && $out['zone_here']) { // свой адрес узнать не удалось, но сайт этой зоны работает на этом сервере: адрес тот же
+        $out['public_ip'] = $pub = (string) $zoneIps[0];
+        $out['zone_same'] = true;
+    }
+    if (in_array($domain, $sites, true) && $domain !== trim((string) @file_get_contents(PANEL_DOMAIN))) {
+        return ['state' => 'taken'] + $out;
+    }
+    $out['ips'] = array_values(array_unique(array_column(@dns_get_record($domain, DNS_A) ?: [], 'ip')));
+    $out['aaaa'] = array_values(array_unique(array_column(@dns_get_record($domain, DNS_AAAA) ?: [], 'ipv6')));
+    $out['state'] = panel_domain_state($pub, $out['ips']);
+    return $out;
+}
+
+/** Куда указывает имя относительно этого сервера: по его внешнему адресу и адресам из A-записей. */
+function panel_domain_state(string $pub, array $ips): string
+{
+    if (!$ips) {
+        return 'none';
+    }
+    if ($pub !== '' && in_array($pub, $ips, true)) {
+        return 'ok';
+    }
+    if (!array_filter($ips, function ($x) {
+        return filter_var($x, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+    })) {
+        return 'private';
+    }
+    return $pub === '' ? 'unknown' : 'other';
+}
+
 function panel_domain_set(string $domain): void
 {
     $domain = strtolower(trim($domain));
@@ -3986,7 +4050,7 @@ function panel_domain_set(string $domain): void
         fail('Этот домен уже занят одним из сайтов на сервере. Выберите отдельное имя, например panel.' . $domain);
     }
     if (!@dns_get_record($domain, DNS_A) && !@dns_get_record($domain, DNS_AAAA) && gethostbyname($domain) === $domain) {
-        fail("Домен $domain пока не найден в DNS.\nСоздайте у регистратора A-запись на внешний адрес сервера, подождите 5–30 минут и повторите.");
+        fail("Домен $domain пока не найден в DNS.\nКакую запись создать и видна ли она уже, показано в «Настройки» → «Адрес панели»: впишите имя в поле.\nСоздайте у регистратора A-запись на внешний адрес сервера, подождите 5–30 минут и повторите.");
     }
     $listen = trim((string) @file_get_contents(PANEL_LISTEN));
     if (!preg_match('/^[0-9a-f.:\[\]]+:\d+$/i', $listen)) {
@@ -4741,6 +4805,9 @@ switch ($cmd) {
         break;
     case 'panel-https-off':
         panel_https_off();
+        break;
+    case 'panel-domain-check':
+        echo json_encode(panel_domain_check((string) ($argv[2] ?? '')), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         break;
     case 'panel-domain-set':
         panel_domain_set((string) ($argv[2] ?? ''));

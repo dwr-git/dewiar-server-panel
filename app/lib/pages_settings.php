@@ -42,6 +42,28 @@ function perf_block(): string
     return $h . '</tbody></table><form method="post" action="?p=settings#speed" style="margin-top:14px">' . csrf_field() . '<input type="hidden" name="op" value="perf_clear"><button class="btn" type="submit">Очистить список</button></form></section>';
 }
 
+/**
+ * Памятка под полем «Домен для панели»: какую запись создать у регистратора, что нужно на роутере и видна ли запись.
+ * Здесь общий вид; когда имя вписано, settings-domain.js подставляет точные значения и повторяет проверку.
+ */
+function panel_domain_guide(): string
+{
+    $c = helper_json_cached(['panel-domain-check', ''], 600)['data'] ?? [];
+    $ip = (string) ($c['public_ip'] ?? '');
+    $lan = (string) ($c['lan_ip'] ?? '');
+    return '<div class="pd-guide" id="pd-guide" data-url="?p=settings&amp;op=domain_check&amp;domain=">'
+        . '<p class="pd-step"><b>1. Создайте запись там, где управляете своим доменом</b> <span class="muted">(у регистратора или DNS-хостинга, раздел «DNS-записи» или «Управление зоной»)</span></p>'
+        . '<dl class="pd-rec"><div><dt>Тип</dt><dd class="mono">A</dd></div><div><dt>Имя (хост, поддомен)</dt><dd class="mono" id="pd-host">panel</dd></div>'
+        . '<div><dt>Значение (адрес IPv4)</dt><dd class="mono" id="pd-ip">' . ($ip !== '' ? e($ip) : 'внешний адрес сервера') . '</dd></div><div><dt>TTL</dt><dd class="pd-soft">как предложено, или 300</dd></div></dl>'
+        . '<p class="muted" id="pd-note">Имя — то, что стоит перед вашим доменом: для panel.example.com это panel. В некоторых кабинетах его пишут целиком. '
+        . ($ip !== '' ? 'Значение — адрес, под которым этот сервер виден в интернете.' : 'Определить внешний адрес сервера панель сейчас не смогла: он тот же, что в A-записи ваших сайтов на этом сервере.') . '</p>'
+        . (!empty($c['behind']) ? '<p class="pd-step"><b>2. Проверьте роутер</b></p><p class="muted">Сервер стоит за роутером' . ($lan !== '' ? ' (в вашей сети его адрес ' . e($lan) . ')' : '') . '. На роутере порты 80 и 443 должны быть направлены на этот адрес. '
+            . 'Если ваши сайты с этого сервера уже открываются из интернета, это уже сделано.</p>' : '')
+        . '<p class="pd-step"><b>' . (!empty($c['behind']) ? '3' : '2') . '. Дождитесь, пока запись станет видна</b></p><p class="pd-state" id="pd-state" data-state="">Впишите имя в поле выше: панель проверит запись и будет повторять проверку сама.</p>'
+        . '<p class="muted">После подключения панель будет открываться из интернета, а не только из вашей сети. Включите <a href="#totp">двухфакторный вход</a> и держите сильный пароль.</p>'
+        . '</div><script src="' . e(asset('settings-domain.js')) . '" defer></script>';
+}
+
 function page_settings(): void
 {
     $result = null;
@@ -87,6 +109,12 @@ function page_settings(): void
             }
         }
     }
+    if (($_GET['op'] ?? '') === 'domain_check' && $admin) { // какую запись создать и видна ли она: ничего не меняет
+        header('Content-Type: application/json; charset=utf-8');
+        session_write_close();
+        echo helper(['panel-domain-check', mb_substr(trim((string) ($_GET['domain'] ?? '')), 0, 253)])[1];
+        return;
+    }
     $info = helper_json(['panel-info']);
     $domain = (string) ($info['data']['domain'] ?? '');
     $listen = (string) ($info['data']['listen'] ?? '');
@@ -130,13 +158,15 @@ function page_settings(): void
             . '<pre class="code">' . e((string) ($info['data']['fingerprint'] ?? '')) . '</pre>'
             . '<p class="muted">Предупреждение исчезнет, когда вы подключите свой домен: панель получит для него заверенный сертификат.</p>'
             . '<form method="post" action="?p=settings" class="inline">' . csrf_field() . '<input type="hidden" name="op" value="domain_set">'
-            . '<label>Домен для панели <input name="domain" required placeholder="panel.example.com" style="width:300px"></label><button class="btn primary" type="submit">Подключить домен</button></form>';
+            . '<label>Домен для панели <input name="domain" id="pd-name" required placeholder="panel.example.com" style="width:300px" autocomplete="off" spellcheck="false"></label><button class="btn primary" type="submit">Подключить домен</button></form>'
+            . panel_domain_guide();
     } else {
         echo '<p>Сейчас панель открывается по адресу <b>http://' . e($listen) . '</b> <span class="badge warn">Без шифрования</span></p>'
-            . '<p class="muted">Чтобы открывать её по своему имени с HTTPS: создайте у регистратора A-запись на внешний адрес сервера, подождите 5–30 минут и введите имя ниже. Панель сама получит сертификат.</p>'
+            . '<p class="muted">Панель можно открывать по своему имени с HTTPS, например panel.ваш-домен. Впишите имя: панель покажет, какую запись создать у регистратора, и проверит, видна ли она. Сертификат панель получит сама.</p>'
             . '<form method="post" action="?p=settings" class="inline">' . csrf_field() . '<input type="hidden" name="op" value="domain_set">'
-            . '<label>Домен для панели <input name="domain" required placeholder="panel.example.com" style="width:300px"></label><button class="btn primary" type="submit">Подключить и включить HTTPS</button></form>'
-            . '<p class="muted">Займёт до минуты. Если что-то не получится, настройки вернутся к прежним.</p>'
+            . '<label>Домен для панели <input name="domain" id="pd-name" required placeholder="panel.example.com" style="width:300px" autocomplete="off" spellcheck="false"></label><button class="btn primary" type="submit">Подключить и включить HTTPS</button></form>'
+            . panel_domain_guide()
+            . '<p class="muted">Подключение займёт до минуты. Если что-то не получится, настройки вернутся к прежним.</p>'
             . '<p class="muted">Домена нет? Соединение можно зашифровать и без него, своим сертификатом: выполните на сервере команду <span class="mono">dewiar-panel https-on</span>. <a href="?p=help#https-self">Что это даёт</a></p>';
     }
     echo '</section>';

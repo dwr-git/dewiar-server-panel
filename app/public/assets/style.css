@@ -1462,3 +1462,22 @@ pre.diff span { margin-bottom: -1.5em; }
 }
 .tune-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 14px; }
 .tune-form label { display: flex; flex-direction: column; gap: 6px; font-weight: 550; max-width: 220px; }
+
+/* Настройки → Адрес панели: памятка о записи у регистратора */
+.pd-guide { margin: 16px 0 6px; padding: 16px 18px; border-radius: 16px; box-shadow: var(--down); }
+.pd-guide .pd-step { margin: 14px 0 8px; }
+.pd-guide .pd-step:first-child { margin-top: 0; }
+.pd-rec { display: grid; grid-template-columns: 70px minmax(120px, 1fr) minmax(150px, 1.2fr) minmax(170px, 1.3fr); gap: 0 22px; margin: 0 0 10px; }
+.pd-rec dt { font-weight: 550; color: var(--muted); font-size: .86rem; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.pd-rec dd { margin: 0; padding: 9px 0; font-weight: 600; overflow-wrap: anywhere; }
+.pd-rec dd.pd-soft { font-weight: 400; color: var(--muted); }
+@media (max-width: 760px) {
+  .pd-rec { grid-template-columns: 1fr; }
+  .pd-rec > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 12px; align-items: baseline; border-bottom: 1px solid var(--line); }
+  .pd-rec dt { border-bottom: 0; padding: 8px 0; }
+  .pd-rec dd { padding: 8px 0; }
+}
+.pd-state { margin: 0 0 12px; padding: 10px 14px; border-radius: 12px; background: var(--none-bg); color: var(--none); line-height: 1.45; }
+.pd-state[data-state="ok"] { background: var(--ok-bg); color: var(--ok); }
+.pd-state[data-state="bad"] { background: var(--bad-bg); color: var(--bad); }
+.pd-state[data-state="wait"] { background: var(--warn-bg); color: var(--warn); }
