@@ -796,7 +796,7 @@ function screen_scan(string $site = ''): array
         'totals' => ['hits' => $site !== '' ? $siteHits($site) : (int) array_sum(array_column($st['min'], 0)), 'ips' => $shown, 'bad' => $tot['bad'], 'attack' => $tot['attack'], 'probe' => $tot['probe'],
             'blocked' => count($banned) + count($own)],
         'blocks' => array_map(function ($t, $v) {
-            return ['target' => (string) $t, 'until' => (int) $v['until'], 'at' => (int) $v['at'], 'via' => (string) $v['via']];
+            return ['target' => (string) $t, 'until' => (int) $v['until'], 'at' => (int) $v['at'], 'via' => (string) $v['via'], 'who' => (string) ($v['who'] ?? '')];
         }, array_keys($blocks), array_values($blocks)),
         'series' => $series,
         'countries' => $countries,
@@ -1084,7 +1084,11 @@ function screen_trust(string $ip, bool $on): void
 /* ---------- Блокировка ---------- */
 
 /** Блокирует адрес или подсеть: через CrowdSec, если он работает, иначе правилом файрвола. $client — адрес того, кто нажал кнопку. */
-function screen_block(string $target, string $client = ''): void
+/**
+ * Блокирует адрес или подсеть на SCREEN_BLOCK_HOURS часов. Возвращает null при удаче или текст причины, почему нельзя.
+ * $who — кто блокирует: '' (человек с экрана) или 'guard' (страж): это видно в списке заблокированных.
+ */
+function screen_block_do(string $target, string $client = '', string $who = ''): ?string
 {
     $target = trim($target);
     $isRange = strpos($target, '/') !== false;
@@ -1092,35 +1096,34 @@ function screen_block(string $target, string $client = ''): void
     if ($isRange) {
         $mask = explode('/', $target, 2)[1];
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false || !ctype_digit($mask) || (int) $mask < 16 || (int) $mask > 32) {
-            fail('Неверная подсеть. Допустимо от /16 до /32.');
+            return 'Неверная подсеть. Допустимо от /16 до /32.';
         }
     } elseif (filter_var($target, FILTER_VALIDATE_IP) === false) {
-        fail('Неверный адрес.');
+        return 'Неверный адрес.';
     }
     if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
-        fail('Это частный или служебный адрес. Блокировать его нельзя: так можно отрезать внутренние службы сервера.');
+        return 'Это частный или служебный адрес. Блокировать его нельзя: так можно отрезать внутренние службы сервера.';
     }
     if ($client !== '' && screen_covers($target, $client)) {
-        fail('Это ваш собственный адрес: с него вы сейчас открыли панель. Блокировка отрезала бы вас от сервера, поэтому она отменена.');
+        return 'Это ваш собственный адрес: с него вы сейчас открыли панель. Блокировка отрезала бы вас от сервера, поэтому она отменена.';
     }
     foreach (screen_own_ips() as $own) {
         if (screen_covers($target, $own)) {
-            fail('Это адрес самого сервера. Блокировать его нельзя.');
+            return 'Это адрес самого сервера. Блокировать его нельзя.';
         }
     }
     $cs = crowdsec_status();
     if (!empty($cs['active']) && which(['cscli'])) {
         $arg = $isRange ? ['-r', $target] : ['-i', $target];
-        $rc = run(array_merge(['cscli', 'decisions', 'add'], $arg, ['-d', '4h', '-R', 'dewiar: экран']), $out);
+        $rc = run(array_merge(['cscli', 'decisions', 'add'], $arg, ['-d', SCREEN_BLOCK_HOURS . 'h', '-R', $who === 'guard' ? 'dewiar: страж' : 'dewiar: экран']), $out);
         if ($rc !== 0) {
-            fail("CrowdSec не принял блокировку:\n" . mb_substr(trim((string) $out), -300));
+            return "CrowdSec не принял блокировку:\n" . mb_substr(trim((string) $out), -300);
         }
-        screen_remember_block($target, 'crowdsec');
-        echo "Заблокировано на 4 часа: $target. Блокировка снимется сама; снять раньше можно на «Экране», вкладка «Заблокированные».\n";
-        return;
+        screen_remember_block($target, 'crowdsec', $who);
+        return null;
     }
     if (!which(['ufw'])) {
-        fail('На сервере нет ни CrowdSec, ни ufw: заблокировать нечем. Включите защиту в разделе «Безопасность».');
+        return 'На сервере нет ни CrowdSec, ни ufw: заблокировать нечем. Включите защиту в разделе «Безопасность».';
     }
     $rc = run(['ufw', 'insert', '1', 'deny', 'from', $target], $out);
     if ($rc !== 0) {
@@ -1128,10 +1131,18 @@ function screen_block(string $target, string $client = ''): void
         $rc = run(['ufw', 'deny', 'from', $target], $out);
     }
     if ($rc !== 0) {
-        fail("Файрвол не принял правило:\n" . mb_substr(trim((string) $out), -300));
+        return "Файрвол не принял правило:\n" . mb_substr(trim((string) $out), -300);
     }
-    screen_remember_block($target, 'ufw');
-    echo "Заблокировано на 4 часа: $target. Блокировка снимется сама; снять раньше можно на «Экране», вкладка «Заблокированные».\n";
+    screen_remember_block($target, 'ufw', $who);
+    return null;
+}
+
+function screen_block(string $target, string $client = ''): void
+{
+    if (($err = screen_block_do($target, $client)) !== null) {
+        fail($err);
+    }
+    echo 'Заблокировано на ' . SCREEN_BLOCK_HOURS . ' часа: ' . trim($target) . ". Блокировка снимется сама; снять раньше можно на «Экране», вкладка «Заблокированные».\n";
 }
 
 /*
@@ -1146,7 +1157,7 @@ function screen_blocks(): array
     $out = [];
     foreach (is_array($l) ? $l : [] as $t => $v) {
         if (is_array($v) && isset($v['until'])) {
-            $out[(string) $t] = ['until' => (int) $v['until'], 'at' => (int) ($v['at'] ?? 0), 'via' => (string) ($v['via'] ?? '')];
+            $out[(string) $t] = ['until' => (int) $v['until'], 'at' => (int) ($v['at'] ?? 0), 'via' => (string) ($v['via'] ?? ''), 'who' => (string) ($v['who'] ?? '')];
         }
     }
     return $out;
@@ -1159,10 +1170,10 @@ function screen_blocks_save(array $l): void
     @chmod($f, 0600);
 }
 
-function screen_remember_block(string $target, string $via): void
+function screen_remember_block(string $target, string $via, string $who = ''): void
 {
     $l = screen_blocks();
-    $l[$target] = ['until' => time() + SCREEN_BLOCK_HOURS * 3600, 'at' => time(), 'via' => $via];
+    $l[$target] = ['until' => time() + SCREEN_BLOCK_HOURS * 3600, 'at' => time(), 'via' => $via, 'who' => $who];
     screen_blocks_save($l);
 }
 
@@ -1211,6 +1222,9 @@ function screen_unblock(string $target): void
     }
     unset($l[$target]);
     screen_blocks_save($l);
+    if (function_exists('guard_freed')) {
+        guard_freed($target); // страж не закроет этот адрес снова за прежнее: только если тот продолжит после разблокировки
+    }
     echo "Разблокировано: $target. Адрес снова может обращаться к сайтам.\n";
 }
 

@@ -37,6 +37,7 @@ require __DIR__ . '/helper_digest.php';
 require __DIR__ . '/helper_adopt.php';
 require __DIR__ . '/helper_snapauto.php';
 require __DIR__ . '/helper_sandbox.php';
+require __DIR__ . '/helper_guard.php';
 require __DIR__ . '/helper_ai.php'; // чтобы клиент MySQL нашёл /root/.my.cnf
 
 const NGINX_BIN  = 'nginx';
@@ -4640,6 +4641,7 @@ switch ($cmd) {
         sitecheck_run(); // доступность сайтов проверяется всегда, даже если оповещения выключены
         own_run(); // свои проверки: адреса и порты с ожидаемым ответом
         nodes_poll(); // «Мои серверы»: состояние других панелей
+        guard_spawn(); // страж: если включён, его цикл проверок перезапускается каждые пять минут
         snapauto_tick(); // слепок по расписанию: запускается в фоне, если настал назначенный час
         digest_tick(); // раз в сутки: замер диска для прогноза и, если включена, утренняя сводка
         site_shots_schedule(); // снимки сайтов для карточек: раз в сутки, отдельной задачей
@@ -4751,7 +4753,7 @@ switch ($cmd) {
         echo json_encode(site_config((string) ($argv[2] ?? '')), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         break;
     default:
-        if (!ext_dispatch($cmd, $argv) && !ai_dispatch($cmd) && !widget_dispatch($cmd, $argv) && !tools_dispatch($cmd, $argv) && !screen_dispatch($cmd, $argv) && !snap_dispatch($cmd, $argv) && !checks_dispatch($cmd, $argv) && !nodes_dispatch($cmd, $argv) && !incidents_dispatch($cmd, $argv) && !digest_dispatch($cmd, $argv) && !adopt_dispatch($cmd, $argv) && !snapauto_dispatch($cmd, $argv) && !sandbox_dispatch($cmd, $argv)) {
+        if (!ext_dispatch($cmd, $argv) && !ai_dispatch($cmd) && !widget_dispatch($cmd, $argv) && !tools_dispatch($cmd, $argv) && !screen_dispatch($cmd, $argv) && !snap_dispatch($cmd, $argv) && !checks_dispatch($cmd, $argv) && !nodes_dispatch($cmd, $argv) && !incidents_dispatch($cmd, $argv) && !digest_dispatch($cmd, $argv) && !adopt_dispatch($cmd, $argv) && !snapauto_dispatch($cmd, $argv) && !sandbox_dispatch($cmd, $argv) && !guard_dispatch($cmd, $argv)) {
             fail('Неизвестная команда');
         }
 }

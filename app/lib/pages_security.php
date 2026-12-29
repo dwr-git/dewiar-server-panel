@@ -46,6 +46,8 @@ function page_security(): void
         page_security_bans();
     } elseif ($t === 'iso') {
         page_security_iso();
+    } elseif ($t === 'guard') {
+        page_security_guard();
     } else {
         page_security_check();
     }
