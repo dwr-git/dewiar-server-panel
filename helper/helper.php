@@ -2772,20 +2772,39 @@ function backup_run(): void
     $log = ['Начало: ' . date('d.m.Y H:i:s')];
     if ($c['files']) {
         $seen = [];
-        foreach (load_sites(false) as $s) {
+        $sites = load_sites(false);
+        $roots = []; // каталог → домен: нужно, чтобы не упаковывать вложенные сайты дважды
+        foreach ($sites as $s) {
+            $r = $s['root'] ? realpath($s['root']) : false;
+            if ($r && is_dir($r) && !isset($roots[$r])) {
+                $roots[$r] = (string) $s['domain'];
+            }
+        }
+        foreach ($sites as $s) {
             $root = $s['root'] ? realpath($s['root']) : false;
             if (!$root || !is_dir($root) || substr_count($root, '/') < 2 || isset($seen[$root])) {
                 continue;
             }
             $seen[$root] = true;
+            // Каталог другого сайта внутри этого (например, поддомен в подпапке) в этот архив не кладём:
+            // у того сайта свой архив, а иначе одни и те же файлы упаковывались бы дважды.
+            $skip = [];
+            $inner = [];
+            foreach ($roots as $r => $dom) {
+                if ($r !== $root && strpos($r, $root . '/') === 0) {
+                    $skip[] = '--exclude=' . basename($root) . substr($r, strlen($root));
+                    $inner[] = $dom;
+                }
+            }
             $out = "$dir/site-{$s['domain']}.tar.gz";
-            $rc = run(['tar', '-czf', $out, '--warning=no-file-changed', '-C', dirname($root), basename($root)], $o);
+            $rc = run(array_merge(['tar', '-czf', $out, '--warning=no-file-changed', '--anchored'], $skip, ['-C', dirname($root), basename($root)]), $o);
             if ($rc > 1) {
                 @unlink($out);
                 $log[] = "ОШИБКА  сайт {$s['domain']}: " . trim((string) $o);
             } else {
                 chmod($out, 0600);
-                $log[] = "готово  сайт {$s['domain']} (" . number_format(filesize($out) / 1048576, 1, ',', ' ') . ' МБ)';
+                $log[] = "готово  сайт {$s['domain']} (" . number_format(filesize($out) / 1048576, 1, ',', ' ') . ' МБ)'
+                    . ($inner ? ', без каталогов вложенных сайтов (у них свои архивы): ' . implode(', ', $inner) : '');
             }
         }
     }
@@ -4867,6 +4886,26 @@ switch ($cmd) {
         break;
     case 'backup-read':
         readfile(backup_path((string) ($argv[2] ?? ''), (string) ($argv[3] ?? '')));
+        break;
+    case 'backup-all': // вся копия одним архивом: файлы уже сжаты, поэтому tar без сжатия, потоком и без временного файла
+        $id = (string) ($argv[2] ?? '');
+        if (!preg_match(SET_RE, $id) || !is_dir(AUTO_DIR . "/$id")) {
+            fail('Копия не найдена');
+        }
+        $names = array_values(array_filter(scandir(AUTO_DIR . "/$id") ?: [], function ($n) use ($id) {
+            return preg_match(BFILE_RE, $n) && is_file(AUTO_DIR . "/$id/$n");
+        }));
+        if (($argv[3] ?? '') === 'size') { // точный размер будущего архива: заголовок 512 байт на файл, содержимое кратно 512, в конце два пустых блока
+            $n = 1024;
+            foreach ($names as $f) {
+                $n += 512 + (int) (ceil(filesize(AUTO_DIR . "/$id/$f") / 512) * 512);
+            }
+            echo $names ? $n : 0;
+            break;
+        }
+        if ($names) {
+            passthru('tar -cf - -b 1 --format=gnu --owner=0 --group=0 -C ' . escapeshellarg(AUTO_DIR . "/$id") . ' -- ' . implode(' ', array_map('escapeshellarg', $names)));
+        }
         break;
     case 'backup-delete':
         if (!preg_match(SET_RE, (string) ($argv[2] ?? '')) || !is_dir(AUTO_DIR . '/' . $argv[2])) {

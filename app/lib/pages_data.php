@@ -178,14 +178,35 @@ function page_backups(): void
                 . ($isDb ? ' ' . action_btn('', 'db_restore', 'auto:' . $set['id'] . '/' . $f['name'], 'Восстановить', 'Восстановить базу из копии',
                     'Содержимое базы будет заменено данными из копии от ' . date('d.m.Y H:i', (int) $set['time']) . '. Текущее состояние перед этим сохранится отдельным дампом.') : '') . '</td></tr>';
         }
-        echo '</tbody></table><p style="margin-top:14px">' . action_btn('danger', 'backup_delete', $set['id'], 'Удалить копию', 'Удалить резервную копию',
-            'Копия от ' . date('d.m.Y H:i', (int) $set['time']) . ' будет удалена с сервера. Восстановить её будет нельзя.') . '</p></details>';
+        $big = (float) $set['size'] > 20 * 1073741824;
+        echo '</tbody></table><div class="form-foot" style="margin-top:14px"><span class="muted">'
+            . ($set['done'] && can('manager') ? 'Одним архивом: все файлы копии в одном файле .tar, ' . e(fmt_bytes((float) $set['size'])) . '. '
+                . ($big ? 'Копия большая: через браузер она будет скачиваться долго, а при обрыве связи придётся начинать заново. Надёжнее настроить «Копии во внешнее хранилище» выше или скачать только нужные файлы.' : '') : '')
+            . '</span><span class="rm-acts">' . ($set['done'] && can('manager') ? '<a class="btn" href="?p=bdownload&amp;id=' . e($set['id']) . '&amp;f=*">Скачать всё одним архивом</a>' : '')
+            . action_btn('danger', 'backup_delete', $set['id'], 'Удалить копию', 'Удалить резервную копию',
+                'Копия от ' . date('d.m.Y H:i', (int) $set['time']) . ' будет удалена с сервера. Восстановить её будет нельзя.') . '</span></div></details>';
     }
     layout('Резервные копии', 'backups', (string) ob_get_clean(), 'Ежедневные копии файлов сайтов и баз данных. Копии лежат на этом же сервере, важные скачивайте к себе. <a href="?p=help#backups">Как это работает</a>');
 }
 
 function download_backup(string $id, string $file): void
 {
+    if ($file === '*') { // вся копия одним архивом: в ней дампы всех баз, поэтому только управляющему и выше
+        $size = can('manager') && preg_match('/^\d{8}-\d{4}$/', $id) ? (int) trim(helper(['backup-all', $id, 'size'])[1]) : 0;
+        if ($size <= 0) {
+            http_response_code(can('manager') ? 404 : 403);
+            echo can('manager') ? 'Такой копии нет.' : 'У вашей роли нет доступа к этой копии.';
+            return;
+        }
+        audit('Резервная копия: скачана целиком', $id, true);
+        session_write_close();
+        @set_time_limit(0);
+        header('Content-Type: application/x-tar');
+        header('Content-Length: ' . $size);
+        header('Content-Disposition: attachment; filename="dewiar-backup-' . $id . '.tar"');
+        helper_stream(['backup-all', $id]);
+        return;
+    }
     // Владелец сайта скачивает только архивы файлов своих сайтов; дампы баз и чужие архивы ему не отдаются
     if (!can('manager') && !(can_site() && preg_match('/^site-(.+)\.tar\.gz$/', $file, $m) && in_array($m[1], my_sites(), true))) {
         http_response_code(403);
