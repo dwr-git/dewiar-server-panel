@@ -7,10 +7,10 @@ declare(strict_types=1);
  */
 
 /** Действия, доступные только администратору (остальные — с роли «Менеджер»). */
-const API_ADMIN_ONLY = '/^(service_|reboot|panel_|sec_|cron_|docker_|user_|alerts_|scan_|ai_|mail_autoclean|shot_setup|dbtool_|screen_|own_|nodes_|site_adopt|site_sandbox)/';
+const API_ADMIN_ONLY = '/^(service_|web_heal_|reboot|panel_|sec_|cron_|docker_|user_|alerts_|scan_|ai_|mail_autoclean|shot_setup|dbtool_|screen_|own_|nodes_|site_adopt|site_sandbox)/';
 
 /** Действия, после которых сбрасываются и тяжёлые кеши (безопасность, обновления, нагрузка). */
-const API_HEAVY_RESET = '/^(sec_|panel_|service_|reboot|docker_|user_|screen_)/';
+const API_HEAVY_RESET = '/^(sec_|web_heal_|panel_|service_|reboot|docker_|user_|screen_)/';
 
 /** Действие страницы => команда помощника. $arg — единственный параметр действия (домен, имя службы и т. п.). */
 /** Действия, доступные владельцу сайта. Аргумент каждого — домен, и он должен быть среди сайтов этого человека. */
@@ -89,6 +89,9 @@ function api_actions(string $arg): array
         'sec_php_on' => ['php-unit-enable', $arg],
         'sec_php_harden' => ['php-harden', $arg],
         'sec_nginx_upgrade' => ['nginx-upgrade'], // обновление nginx: проверка настроек новой версией, сайтов до и после, возврат прежней версии
+        'sec_upgrade_result' => ['sec-upgrade-result'], // отчёт фонового обновления пакетов
+        'web_heal_on' => ['web-heal-on'], // подъём веб-сервера после сбоя: настройка systemd «повторить запуск» и проверка раз в 5 минут
+        'web_heal_off' => ['web-heal-off'],
         'sec_nginx_upgrade_result' => ['nginx-upgrade-result'], // отчёт фонового обновления nginx: окно спрашивает его, пока обновление идёт
         'sec_php_move' => array_merge(['php-move'], array_pad(explode('>', $arg, 2), 2, '')), // все сайты панели с одной службы PHP на другую, каждый с проверкой и возвратом
         'dbtool_setup' => ['dbtool-setup'],
@@ -131,7 +134,7 @@ function api_handle(string $method): void
     }
     if (isset($map[$action])) {
         [$rc, $out] = helper($map[$action]);
-        if ($action === 'sec_nginx_upgrade_result') { // опрос раз в несколько секунд: не сбрасывает память и не пишется в журнал действий
+        if ($action === 'sec_nginx_upgrade_result' || $action === 'sec_upgrade_result') { // опрос раз в несколько секунд: не сбрасывает память и не пишется в журнал действий
             $r = json_decode($out, true);
             if (is_array($r) && $r['rc'] !== null) {
                 cache_clear(true);

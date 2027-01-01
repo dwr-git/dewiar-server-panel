@@ -23,6 +23,9 @@ putenv('LC_ALL=C.UTF-8');
 putenv('LANG=C.UTF-8');
 putenv('LC_MESSAGES');
 putenv('LANGUAGE');
+// После установки пакетов Ubuntu сама перезапускает службы, которые пользовались обновлёнными библиотеками, и среди них сеть.
+// nginx в эту секунду не находит свой адрес и остаётся лежать. При установках из панели система только перечисляет такие службы.
+putenv('NEEDRESTART_MODE=l');
 // Время — по часам сервера: PHP без date.timezone считает по UTC и расходится с cron и журналами nginx
 if ((string) get_cfg_var('date.timezone') === '') { // в php.ini пояс не задан явно
     $tzName = trim((string) @file_get_contents('/etc/timezone'));
@@ -3107,25 +3110,295 @@ function sec_refresh(): void
     exit($rc === 0 ? 0 : 1);
 }
 
-function sec_upgrade(): void
+/** Пакеты веб-сервера и PHP, для которых есть обновление. nginx сюда не входит: у него своя кнопка с проверкой сайтов и возвратом. */
+function sec_upgrade_pkgs(): array
 {
     $rep = security_report();
-    $pkgs = array_values(array_filter(array_column($rep['updates']['web'] ?? [], 'pkg'), function ($p) {
-        return !preg_match('/^(nginx|libnginx-mod)/', $p); // nginx обновляется своей кнопкой: с проверкой сайтов и возвратом прежней версии
+    return array_values(array_filter(array_column($rep['updates']['web'] ?? [], 'pkg'), function ($p) {
+        return !preg_match('/^(nginx|libnginx-mod)/', $p);
     }));
+}
+
+/** Пакет — сама другая панель управления (не её сборки PHP): такие панель без человека не обновляет. */
+function pkg_foreign_panel(string $pkg): string
+{
+    if (preg_match('/^fastpanel2?(-(?!php\d|fphp)[a-z0-9-]+)?$/', $pkg)) {
+        return 'FASTPANEL';
+    }
+    foreach (['hestia' => 'Hestia', 'vesta' => 'Vesta', 'ispmanager' => 'ispmanager', 'ispsystem' => 'ispmanager', 'psa' => 'Plesk', 'plesk' => 'Plesk', 'cpanel' => 'cPanel', 'aapanel' => 'aaPanel', 'cyberpanel' => 'CyberPanel'] as $pre => $name) {
+        if (strpos($pkg, $pre) === 0) {
+            return $name;
+        }
+    }
+    return '';
+}
+
+/** Что установка изменила бы на самом деле: [удалит, [пакет => [было, станет]]]. Ничего не ставит. */
+function apt_simulate(array $pkgs): array
+{
+    run(array_merge(['apt-get', 'install', '-s', '--only-upgrade'], $pkgs), $sim);
+    preg_match_all('/^Remv (\S+)/m', (string) $sim, $rm);
+    preg_match_all('/^Inst (\S+) (?:\[([^\]]+)\] )?\((\S+)/m', (string) $sim, $m, PREG_SET_ORDER);
+    $inst = [];
+    foreach ($m as $x) {
+        $inst[$x[1]] = [$x[2], $x[3]];
+    }
+    return [$rm[1], $inst];
+}
+
+/** Службы веб-сервера и PHP, которые сейчас работают. */
+function web_units_up(): array
+{
+    $up = [];
+    foreach (list_services() as $sv) {
+        if (preg_match('/^(nginx|apache2|httpd|(fp2-)?php[0-9.]*-?fpm)\.service$/', $sv['unit']) && in_array($sv['active'], ['active', 'activating', 'reloading'], true)) {
+            $up[] = $sv['unit'];
+        }
+    }
+    return $up;
+}
+
+/**
+ * После установки пакетов: службы веб-сервера и PHP, которые работали до неё и не работают теперь, запускаются заново.
+ * Три попытки с паузой: если сеть в эту секунду переподключалась, адрес успевает вернуться. Возвращает строки отчёта.
+ */
+function web_revive(array $before): array
+{
+    $rep = [];
+    foreach (array_diff($before, web_units_up()) as $unit) {
+        $name = preg_replace('/\.service$/', '', $unit);
+        $ok = false;
+        $why = '';
+        for ($i = 0; $i < 3 && !$ok; $i++) {
+            if ($i) {
+                sleep(3);
+            }
+            if ($unit === 'nginx.service' && run([NGINX_BIN, '-t'], $t) !== 0) {
+                $why = trim((string) $t);
+                continue;
+            }
+            run(['systemctl', 'start', $unit], $o);
+            usleep(700000);
+            run(['systemctl', 'is-active', $unit], $act);
+            $ok = trim((string) $act) === 'active';
+            $why = trim((string) $o);
+        }
+        $rep[] = $ok ? "Служба $name после установки не работала: панель запустила её заново."
+            : "Служба $name после установки не работает, и запустить её не удалось" . ($why !== '' ? ":\n" . mb_substr($why, -600) : '.');
+    }
+    return $rep;
+}
+
+/** Запускает обновление пакетов отдельной задачей: вместе с ними перезапускается nginx, через который может открываться панель. */
+function sec_upgrade_start(): void
+{
+    if (bg_job_result('sec-upgrade')['running']) {
+        echo "Обновление пакетов уже идёт.\n";
+        exit(0);
+    }
+    if (!sec_upgrade_pkgs()) {
+        fail('Для Apache и PHP обновлений в репозиториях нет. Нажмите «Проверить обновления» и повторите. nginx обновляется своей кнопкой в карточке nginx.');
+    }
+    bg_job_start('sec-upgrade', ['sec-upgrade-run']);
+    echo "STARTED\n";
+    exit(0);
+}
+
+function sec_upgrade(): void
+{
+    $pkgs = sec_upgrade_pkgs();
     if (!$pkgs) {
-        fail('Для nginx, Apache и PHP обновлений в репозиториях нет. Нажмите «Проверить обновления» и повторите.');
+        fail('Для Apache и PHP обновлений в репозиториях нет. Нажмите «Проверить обновления» и повторите.');
     }
     putenv('DEBIAN_FRONTEND=noninteractive');
-    echo 'Обновляются пакеты: ', implode(', ', $pkgs), "\n\n";
-    $rc = run(array_merge(['apt-get', 'install', '--only-upgrade', '-y', '-o', 'Dpkg::Options::=--force-confold', '-o', 'Dpkg::Options::=--force-confdef'], $pkgs), $out);
+    // Сначала смотрим, что установка изменит на самом деле: вместе с запрошенными пакетами система может потянуть другие.
+    $skipped = [];
+    [$rm, $inst] = apt_simulate($pkgs);
+    $foreign = array_filter(array_map('pkg_foreign_panel', array_keys($inst)));
+    if ($rm || $foreign) { // разбираем по одному: ставим только то, что ничего не удаляет и не трогает чужую панель управления
+        $keep = [];
+        foreach ($pkgs as $p) {
+            [$r1, $i1] = apt_simulate([$p]);
+            $f1 = array_values(array_unique(array_filter(array_map('pkg_foreign_panel', array_keys($i1)))));
+            if ($r1) {
+                $skipped[$p] = 'его обновление удалило бы пакеты: ' . implode(', ', $r1);
+            } elseif ($f1) {
+                $skipped[$p] = 'вместе с ним обновилась бы сама панель ' . implode(', ', $f1);
+            } else {
+                $keep[] = $p;
+            }
+        }
+        $pkgs = $keep;
+        [$rm, $inst] = $pkgs ? apt_simulate($pkgs) : [[], []];
+    }
+    foreach ($skipped as $p => $why) {
+        echo "Пропущен $p: $why.\n";
+    }
+    if ($skipped) {
+        echo "Такие обновления панель без вас не ставит. Если они нужны, поручите их ИИ-помощнику: он покажет, что изменится, и спросит подтверждение.\n\n";
+    }
+    if (!$pkgs || $rm) {
+        fail($pkgs ? 'Обновление удалило бы пакеты: ' . implode(', ', $rm) . '. Панель так не делает.' : 'Ставить нечего: все обновления из списка затрагивают не только веб-сервер и PHP.');
+    }
+    echo 'Обновляются пакеты: ', implode(', ', $pkgs), "\n";
+    if ($extra = array_diff(array_keys($inst), $pkgs)) {
+        echo 'Вместе с ними система обновит: ', implode(', ', $extra), "\n";
+    }
+    echo "\n";
+    $before = web_units_up();
+    $rc = run(array_merge(['apt-get', 'install', '--only-upgrade', '-y', '-q', '-o', 'Dpkg::Use-Pty=0', '-o', 'Dpkg::Options::=--force-confold', '-o', 'Dpkg::Options::=--force-confdef'], $pkgs), $out);
     echo trim((string) $out), "\n";
+    // Службы проверяются дважды с паузой: сразу после установки служба может ещё останавливаться и выглядеть работающей.
+    // И при ошибке установки тоже: сайты важнее.
+    $revived = [];
+    for ($pass = 0; $pass < 2; $pass++) {
+        sleep(2);
+        $revived = array_merge($revived, web_revive($before));
+    }
+    if ($revived) {
+        echo "\n", implode("\n", array_unique($revived)), "\n";
+    }
     if ($rc !== 0) {
         fail('Обновление завершилось с ошибкой, подробности выше.');
     }
-    $err = nginx_test_reload();
-    echo $err === null ? "\nПакеты обновлены, nginx проверен и работает.\n" : "\nПакеты обновлены, но nginx сообщает об ошибке конфигурации:\n$err\n";
+    $down = array_diff($before, web_units_up());
+    $err = in_array('nginx.service', $before, true) && !in_array('nginx.service', $down, true) ? nginx_test_reload() : null;
+    echo $err === null && !$down ? "\nПакеты обновлены. Веб-сервер и PHP работают: " . implode(', ', array_map(function ($u) {
+        return preg_replace('/\.service$/', '', $u);
+    }, $before)) . ".\n" : ($err !== null ? "\nПакеты обновлены, но nginx сообщает об ошибке конфигурации:\n$err\n" : "\nПакеты обновлены, но не работают службы: " . implode(', ', $down) . ". Откройте «Сервер» → «Службы».\n");
+    if (preg_match('/Services to be restarted|outdated (libraries|binaries)/i', (string) $out)) {
+        echo "Остальные службы система сама не перезапускала: какие из них ещё работают на прежних библиотеках, она перечислила выше. Они обновятся при перезагрузке сервера.\n";
+    }
+    exit($err === null && !$down ? 0 : 1);
+}
+
+/* ---------- Подъём веб-сервера после сбоя ---------- */
+
+const WEB_HEAL_FLAG = '/etc/dewiar-panel/web-heal';
+const WEB_HEAL_LOG = '/var/lib/dewiar-checks/web-heal.log';
+
+function web_heal_dropin(string $unit): string
+{
+    return "/etc/systemd/system/$unit.d/dewiar-heal.conf";
+}
+
+/** Службы веб-сервера, которые есть на этом сервере: как они ведут себя при сбое запуска и работают ли сейчас. */
+function web_heal_units(): array
+{
+    $res = [];
+    foreach (['nginx.service', 'apache2.service', 'httpd.service'] as $unit) {
+        run(['systemctl', 'show', $unit, '-p', 'LoadState', '-p', 'Restart', '-p', 'ActiveState', '-p', 'UnitFileState'], $o);
+        $v = [];
+        foreach (explode("\n", (string) $o) as $line) {
+            if (strpos($line, '=') !== false) {
+                [$k, $val] = explode('=', $line, 2);
+                $v[$k] = trim($val);
+            }
+        }
+        if (($v['LoadState'] ?? '') !== 'loaded') {
+            continue;
+        }
+        $res[] = ['unit' => $unit, 'restart' => $v['Restart'] ?? '', 'active' => $v['ActiveState'] ?? '', 'enabled' => ($v['UnitFileState'] ?? '') === 'enabled',
+            'own' => is_file(web_heal_dropin($unit)), 'heals' => in_array($v['Restart'] ?? '', ['on-failure', 'always'], true)];
+    }
+    return $res;
+}
+
+function web_heal_state(): array
+{
+    $last = '';
+    if (is_file(WEB_HEAL_LOG)) {
+        $lines = array_filter(explode("\n", trim((string) file_get_contents(WEB_HEAL_LOG))));
+        $last = (string) end($lines);
+    }
+    return ['systemd' => which(['systemctl']) !== null && is_dir('/run/systemd/system'), 'on' => is_file(WEB_HEAL_FLAG), 'units' => web_heal_units(), 'last' => $last];
+}
+
+/**
+ * Включает или выключает подъём веб-сервера после сбоя. Включение: службам nginx и Apache, которые сами не повторяют неудачный
+ * запуск, добавляется настройка systemd «повторить через 5 секунд» отдельным файлом; сами службы не перезапускаются.
+ * Выключение убирает только файлы панели.
+ */
+function web_heal_set(bool $on): void
+{
+    $units = web_heal_units();
+    if (!$units) {
+        fail('На сервере не найдены службы nginx или Apache под управлением systemd: включать нечего.');
+    }
+    $changed = [];
+    foreach ($units as $u) {
+        $f = web_heal_dropin($u['unit']);
+        $name = preg_replace('/\.service$/', '', $u['unit']);
+        if ($on && !$u['heals'] && !$u['own']) {
+            if (!is_dir(dirname($f))) {
+                mkdir(dirname($f), 0755, true);
+            }
+            file_put_contents($f, "# Dewiar Server Panel: если служба не смогла запуститься или упала, система повторит запуск через 5 секунд.\n"
+                . "# Остановку человеком это не затрагивает. Убирается кнопкой в панели: «Сервер» → «Службы».\n[Service]\nRestart=on-failure\nRestartSec=5s\n");
+            $changed[] = $name;
+        } elseif (!$on && $u['own']) {
+            unlink($f);
+            @rmdir(dirname($f)); // каталог убирается, только если в нём не осталось чужих файлов
+            $changed[] = $name;
+        }
+    }
+    if ($changed) {
+        run(['systemctl', 'daemon-reload'], $o);
+    }
+    if ($on) {
+        file_put_contents(WEB_HEAL_FLAG, date('c') . "\n");
+        $bad = [];
+        foreach (web_heal_units() as $u) {
+            if (!$u['heals']) {
+                $bad[] = preg_replace('/\.service$/', '', $u['unit']);
+            }
+        }
+        if ($bad) {
+            foreach ($bad as $b) {
+                @unlink(web_heal_dropin("$b.service"));
+                @rmdir(dirname(web_heal_dropin("$b.service")));
+            }
+            run(['systemctl', 'daemon-reload'], $o);
+            @unlink(WEB_HEAL_FLAG);
+            fail('Система не приняла настройку для: ' . implode(', ', $bad) . ". Файлы панели убраны, всё осталось как было.\nНажмите «Разобраться с ИИ» или сообщите об ошибке кнопкой с жучком.");
+        }
+        echo $changed ? 'Включено для: ' . implode(', ', $changed) . ".\n" : "Службы веб-сервера уже настроены повторять запуск: менять было нечего.\n";
+        echo "Если служба не сможет запуститься или упадёт, система повторит запуск через 5 секунд, и так пока не получится.\n"
+            . "Раз в 5 минут панель дополнительно проверяет, что веб-сервер работает, и запускает его, если система сдалась.\n"
+            . "Остановку кнопкой «Остановить» или командой это не затрагивает. Сами службы сейчас не перезапускались.\n";
+    } else {
+        @unlink(WEB_HEAL_FLAG);
+        echo $changed ? 'Настройка панели убрана у: ' . implode(', ', $changed) . ".\n" : '';
+        echo "Подъём после сбоя выключен: службы ведут себя так, как задано в системе. Сами службы не перезапускались.\n";
+    }
     exit(0);
+}
+
+/**
+ * Раз в 5 минут: служба веб-сервера включена в автозапуск, но systemd считает её упавшей и больше не пробует. Панель проверяет
+ * настройки и запускает её. Остановленную человеком службу (она «inactive», а не «failed») не трогает.
+ */
+function web_heal_run(): void
+{
+    if (!is_file(WEB_HEAL_FLAG)) {
+        return;
+    }
+    foreach (web_heal_units() as $u) {
+        if (!$u['enabled'] || $u['active'] !== 'failed') {
+            continue;
+        }
+        $name = preg_replace('/\.service$/', '', $u['unit']);
+        if ($u['unit'] === 'nginx.service' && run([NGINX_BIN, '-t'], $t) !== 0) {
+            $res = 'не запущен: в настройках ошибка';
+        } else {
+            run(['systemctl', 'start', $u['unit']], $o);
+            run(['systemctl', 'is-active', $u['unit']], $act);
+            $res = trim((string) $act) === 'active' ? 'запущен панелью' : 'запустить не удалось';
+        }
+        $lines = is_file(WEB_HEAL_LOG) ? array_slice(explode("\n", trim((string) file_get_contents(WEB_HEAL_LOG))), -49) : [];
+        $lines[] = date('d.m.Y H:i') . " · $name лежал после сбоя · $res";
+        file_put_contents(WEB_HEAL_LOG, implode("\n", $lines) . "\n");
+    }
 }
 
 /** Удаляет временный каталог со всем содержимым. Работает только внутри каталога проверок панели. */
@@ -3342,17 +3615,49 @@ function nginx_upgrade(): void
         . "\nНажмите «Объяснить с ИИ»: помощник разберёт, что произошло.");
 }
 
-const NGX_UP_LOG = '/var/lib/dewiar-checks/nginx-upgrade.log';
-const NGX_UP_RC  = '/var/lib/dewiar-checks/nginx-upgrade.rc';
 
-/** Состояние фонового обновления nginx: идёт ли оно, чем закончилось (rc) и что успело написать. */
+/** Файлы фоновой задачи помощника: отчёт и код завершения. */
+function bg_job_files(string $name): array
+{
+    return ["/var/lib/dewiar-checks/$name.log", "/var/lib/dewiar-checks/$name.rc"];
+}
+
+/** Состояние фоновой задачи: идёт ли она, чем закончилась и что успела написать. */
+function bg_job_result(string $name): array
+{
+    [$logF, $rcF] = bg_job_files($name);
+    $rc = is_file($rcF) ? trim((string) file_get_contents($rcF)) : '';
+    $log = is_file($logF) ? (string) file_get_contents($logF, false, null, 0, 65536) : '';
+    $age = is_file($logF) ? time() - (int) filemtime($logF) : -1;
+    // «started» без итога дольше 15 минут — задача оборвалась (например, сервер перезагрузили)
+    return ['started' => is_file($logF), 'running' => $rc === '' && $age >= 0 && $age < 900, 'rc' => $rc === '' ? null : (int) $rc, 'log' => $log, 'age' => $age];
+}
+
+/**
+ * Запускает команду помощника отдельной задачей и сразу возвращается. Отчёт пишется в файл и переживает перезапуск nginx,
+ * через который может открываться сама панель: окно в браузере спрашивает его, пока задача идёт.
+ */
+function bg_job_start(string $name, array $args): void
+{
+    [$logF, $rcF] = bg_job_files($name);
+    if (!is_dir(dirname($logF))) {
+        mkdir(dirname($logF), 0755, true);
+    }
+    @unlink($rcF);
+    file_put_contents($logF, '');
+    chmod($logF, 0600);
+    $self = is_file('/usr/local/sbin/dewiar-helper') ? ['/usr/local/sbin/dewiar-helper'] : [PHP_BINARY, $_SERVER['SCRIPT_FILENAME']];
+    $job = implode(' ', array_map('escapeshellarg', array_merge($self, $args))) . ' > ' . escapeshellarg($logF) . ' 2>&1; echo $? > ' . escapeshellarg($rcF);
+    $ok = which(['systemd-run']) && (run(['systemd-run', '--no-block', '--collect', '--quiet', '--unit', "dewiar-$name-" . time(), 'sh', '-c', $job], $o) === 0
+        || run(['systemd-run', '--no-block', '--quiet', '--unit', "dewiar-$name-" . time() . 'b', 'sh', '-c', $job], $o) === 0);
+    if (!$ok) {
+        run(['sh', '-c', "nohup sh -c " . escapeshellarg($job) . ' >/dev/null 2>&1 &'], $o);
+    }
+}
+
 function nginx_upgrade_result(): array
 {
-    $rc = is_file(NGX_UP_RC) ? trim((string) file_get_contents(NGX_UP_RC)) : '';
-    $log = is_file(NGX_UP_LOG) ? (string) file_get_contents(NGX_UP_LOG, false, null, 0, 65536) : '';
-    $age = is_file(NGX_UP_LOG) ? time() - (int) filemtime(NGX_UP_LOG) : -1;
-    // «started» без итога дольше 15 минут — обновление оборвалось (например, сервер перезагрузили)
-    return ['started' => is_file(NGX_UP_LOG), 'running' => $rc === '' && $age >= 0 && $age < 900, 'rc' => $rc === '' ? null : (int) $rc, 'log' => $log, 'age' => $age];
+    return bg_job_result('nginx-upgrade');
 }
 
 /** Запускает обновление nginx отдельной задачей и сразу возвращается. Вторая задача, пока идёт первая, не запускается. */
@@ -3369,19 +3674,7 @@ function nginx_upgrade_start(): void
     if (!$plan) {
         fail($why);
     }
-    if (!is_dir(dirname(NGX_UP_LOG))) {
-        mkdir(dirname(NGX_UP_LOG), 0755, true);
-    }
-    @unlink(NGX_UP_RC);
-    file_put_contents(NGX_UP_LOG, '');
-    chmod(NGX_UP_LOG, 0600);
-    $self = is_file('/usr/local/sbin/dewiar-helper') ? ['/usr/local/sbin/dewiar-helper'] : [PHP_BINARY, $_SERVER['SCRIPT_FILENAME']];
-    $job = implode(' ', array_map('escapeshellarg', array_merge($self, ['nginx-upgrade-run']))) . ' > ' . escapeshellarg(NGX_UP_LOG) . ' 2>&1; echo $? > ' . escapeshellarg(NGX_UP_RC);
-    $ok = which(['systemd-run']) && (run(['systemd-run', '--no-block', '--collect', '--quiet', '--unit', 'dewiar-nginx-upgrade-' . time(), 'sh', '-c', $job], $o) === 0
-        || run(['systemd-run', '--no-block', '--quiet', '--unit', 'dewiar-nginx-upgrade-' . time() . 'b', 'sh', '-c', $job], $o) === 0);
-    if (!$ok) {
-        run(['sh', '-c', "nohup sh -c " . escapeshellarg($job) . ' >/dev/null 2>&1 &'], $o);
-    }
+    bg_job_start('nginx-upgrade', ['nginx-upgrade-run']);
     echo "STARTED\n";
     exit(0);
 }
@@ -6080,8 +6373,23 @@ switch ($cmd) {
     case 'sec-refresh':
         sec_refresh();
         break;
-    case 'sec-upgrade':
+    case 'sec-upgrade': // запуск в фоне: вместе с пакетами перезапускается nginx, через который может открываться панель
+        sec_upgrade_start();
+        break;
+    case 'sec-upgrade-run':
         sec_upgrade();
+        break;
+    case 'web-heal':
+        echo json_encode(web_heal_state(), JSON_UNESCAPED_UNICODE);
+        break;
+    case 'web-heal-on':
+        web_heal_set(true);
+        break;
+    case 'web-heal-off':
+        web_heal_set(false);
+        break;
+    case 'sec-upgrade-result':
+        echo json_encode(bg_job_result('sec-upgrade'), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
         break;
     case 'sec-http2-off':
         sec_http2_off();
@@ -6237,6 +6545,7 @@ switch ($cmd) {
     case 'alerts-run':
         site_tmp_gc(); // раз в сутки: старые файлы из своих временных папок сайтов
         screen_blocks_expire(); // блокировки с «Экрана» временные: истёкшие снимаются, даже если экран никто не открывал
+        web_heal_run(); // веб-сервер лежит после сбоя: поднимаем до проверки сайтов, если это включено
         sitecheck_run(); // доступность сайтов проверяется всегда, даже если оповещения выключены
         own_run(); // свои проверки: адреса и порты с ожидаемым ответом
         nodes_poll(); // «Мои серверы»: состояние других панелей

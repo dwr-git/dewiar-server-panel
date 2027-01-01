@@ -65,14 +65,16 @@
             }, 3000);
             return;
           }
-          if (res.ok && pending.action === 'sec_nginx_upgrade') { // обновление идёт в фоне: отчёт спрашиваем, пока оно не закончится
+          var bg = { sec_nginx_upgrade: ['sec_nginx_upgrade_result', 'Обновление идёт. nginx на несколько секунд перезапустится; окно дождётся отчёта само, обычно это меньше минуты.', 'Обновление nginx', 'Отчёт не пришёл. Обновите страницу: карточка nginx покажет, какая версия стоит сейчас.'],
+            sec_upgrade: ['sec_upgrade_result', 'Пакеты устанавливаются. Веб-сервер может на несколько секунд перезапуститься; окно дождётся отчёта само, обычно это 1–3 минуты.', 'Обновление пакетов веб-сервера и PHP', 'Отчёт не пришёл. Обновите страницу: блок «Обновления пакетов» покажет, что ещё ждёт установки.'] }[pending.action];
+          if (res.ok && bg) { // задача идёт в фоне: отчёт спрашиваем, пока она не закончится
             // Панель может сама открываться через nginx, а он во время обновления перезапускается: неудачный опрос не ошибка, спрашиваем дальше.
             var t0 = Date.now();
-            text.textContent = 'Обновление идёт. nginx на несколько секунд перезапустится; окно дождётся отчёта само, обычно это меньше минуты.';
+            text.textContent = bg[1];
             log.hidden = false;
             log.textContent = '';
             var ask = function () {
-              fetch('?p=api', { method: 'POST', headers: { 'X-CSRF': csrf }, body: new URLSearchParams({ action: 'sec_nginx_upgrade_result', arg: '' }), cache: 'no-store' })
+              fetch('?p=api', { method: 'POST', headers: { 'X-CSRF': csrf }, body: new URLSearchParams({ action: bg[0], arg: '' }), cache: 'no-store' })
                 .then(function (r) { return r.json(); })
                 .then(function (j) {
                   var job = j && j.job;
@@ -84,7 +86,7 @@
                     var ex2 = document.getElementById('dlg-explain');
                     if (ex2) {
                       ex2.hidden = success;
-                      document.getElementById('dlg-ask').setAttribute('data-ask', 'Обновление nginx кнопкой в панели Dewiar Server Panel закончилось неудачей. Вот отчёт панели:\n\n' + (job.log || '').slice(0, 3500) + '\n\nОбъясни простыми словами, что произошло, и предложи, что делать. Менять что-либо только после моего подтверждения.');
+                      document.getElementById('dlg-ask').setAttribute('data-ask', bg[2] + ' кнопкой в панели Dewiar Server Panel закончилось неудачей. Вот отчёт панели:\n\n' + (job.log || '').slice(0, 3500) + '\n\nОбъясни простыми словами, что произошло, и предложи, что делать. Менять что-либо только после моего подтверждения.');
                     }
                     ok.hidden = true;
                     cancel.disabled = false;
@@ -96,7 +98,7 @@
                 })
                 .catch(function (e) {
                   if ((e && e.message === 'stopped') || Date.now() - t0 > 600000) {
-                    text.textContent = 'Отчёт не пришёл. Обновите страницу: карточка nginx покажет, какая версия стоит сейчас.';
+                    text.textContent = bg[3];
                     ok.hidden = true; cancel.disabled = false; cancel.textContent = 'Закрыть'; done = true;
                     return;
                   }

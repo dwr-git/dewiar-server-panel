@@ -151,6 +151,13 @@ function page_overview(): void
     if (!empty($pu['data']['latest']) && version_compare($pu['data']['latest'], DSP_VERSION, '>')) {
         echo '<p class="banner">Доступна новая версия панели: <b>' . e($pu['data']['latest']) . '</b>. <a href="?p=settings#update">Обновить в один клик</a></p>';
     }
+    foreach ($services['data'] ?? [] as $sv) { // веб-сервер должен работать, но лежит: сайты не открываются, это важнее всего остального на странице
+        if (preg_match('/^(nginx|apache2|httpd)\.service$/', (string) $sv['unit'], $wm) && $sv['enabled'] === 'enabled' && !in_array($sv['active'], ['active', 'activating', 'reloading'], true)) {
+            echo '<p class="alert web-down"><b>Веб-сервер ' . e($wm[1]) . ' не работает: сайты не открываются.</b> '
+                . (can('admin') ? action_btn('primary', 'service_start', $sv['unit'], 'Запустить ' . e($wm[1]), 'Запустить ' . $wm[1], 'Служба ' . $wm[1] . ' будет запущена. Для nginx сначала проверяется конфигурация.')
+                    . ' <a href="?p=services#heal">Чтобы он поднимался сам</a>' : 'Сообщите администратору.') . '</p>';
+        }
+    }
     if (can('admin')) {
         echo screen_tabs(false);
     }

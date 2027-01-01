@@ -470,6 +470,7 @@ function components(): array
     $add('ufw', 'Файрвол ufw', 'Закрывает снаружи лишние порты', which(['ufw']) !== null, ['link' => '?p=security&t=fw']);
     $add('fail2ban', 'fail2ban или CrowdSec', 'Блокирует адреса, подбирающие пароли. Достаточно одного из двух', which(['fail2ban-client']) !== null || which(['cscli']) !== null, ['link' => '?p=security&t=bans']);
     $add('autoupd', 'Автообновления безопасности', 'Система сама ставит исправления раз в сутки', which(['unattended-upgrade', 'unattended-upgrades']) !== null, ['link' => '?p=security']);
+    $add('heal', 'Подъём веб-сервера после сбоя', 'nginx и Apache сами запускаются заново, если не смогли стартовать или упали', is_file('/etc/dewiar-panel/web-heal'), ['link' => '?p=services']);
     $mail = which(['exim4', 'exim']) !== null || which(['postqueue']) !== null;
     $c[] = ['id' => 'mail', 'title' => 'Почтовый сервер', 'why' => 'Раздел «Почта»: очередь писем и ящики. Панель показывает уже работающий Exim или Postfix, сама почтовый сервер не ставит: ему нужна настройка домена и подписи писем',
         'on' => $mail, 'install' => false, 'link' => '', 'action' => '', 'size' => ''];

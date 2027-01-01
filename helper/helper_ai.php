@@ -1413,7 +1413,7 @@ function ai_exec(): void
     $session = (string) ($in['session'] ?? '');
     ai_mark_running($session, 'exec');
     $p = proc_open(['timeout', '-k', '5', '90', 'bash', '-c', $cmd], [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, '/root',
-        ['PATH' => (string) getenv('PATH'), 'HOME' => '/root', 'LANG' => 'C.UTF-8', 'TERM' => 'dumb', 'PAGER' => 'cat', 'SYSTEMD_PAGER' => '', 'DEBIAN_FRONTEND' => 'noninteractive', 'GIT_TERMINAL_PROMPT' => '0']);
+        ['PATH' => (string) getenv('PATH'), 'HOME' => '/root', 'LANG' => 'C.UTF-8', 'TERM' => 'dumb', 'PAGER' => 'cat', 'SYSTEMD_PAGER' => '', 'DEBIAN_FRONTEND' => 'noninteractive', 'NEEDRESTART_MODE' => 'l', 'GIT_TERMINAL_PROMPT' => '0']);
     if (!is_resource($p)) {
         echo json_encode(['state' => 'ran', 'rc' => 127, 'output' => 'Не удалось запустить команду.', 'level' => $level], $json);
         return;

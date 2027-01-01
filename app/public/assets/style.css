@@ -1605,3 +1605,6 @@ button.edge-btn { border: 0; background: none; padding: 0; cursor: pointer; font
 
 /* Пометка «данные из памяти, новые собираются» */
 .stale-note { margin: 0 0 14px; padding: 8px 14px; border-radius: 12px; background: var(--none-bg); font-size: .92rem; }
+
+/* Главная: веб-сервер лежит. Текст, кнопка и ссылка встают в ряд, а на узком экране — друг под другом. */
+.web-down { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
