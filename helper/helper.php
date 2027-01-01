@@ -4684,7 +4684,139 @@ function fw_plan(): array
     foreach ($allow as $p) {
         $uniq["{$p['proto']}:{$p['port']}"] = $p;
     }
-    return ['allow' => array_values($uniq), 'close' => $close];
+    $bridges = fw_bridges();
+    $peers = [];
+    if ($close) {
+        run(['ss', '-H', '-tn', 'state', 'established'], $est);
+        $peers = fw_peers_parse((string) $est, fw_own_addrs(), $bridges, array_column($close, 'name', 'port'));
+    }
+    return ['allow' => array_values($uniq), 'close' => $close, 'bridges' => array_keys($bridges), 'peers' => $peers];
+}
+
+/** Мосты Docker с их сетями: [имя => [адрес, длина маски]]. Контейнеры на них — программы этого же сервера. */
+function fw_bridges(): array
+{
+    run(['ip', '-o', '-4', 'addr', 'show'], $out);
+    $res = [];
+    foreach (explode("\n", (string) $out) as $l) {
+        if (preg_match('/^\d+:\s+(docker\d+|br-[0-9a-f]{12})\s+inet\s+(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})\b/', $l, $m)) {
+            $res[$m[1]] = [$m[2], (int) $m[3]];
+        }
+    }
+    return $res;
+}
+
+/** Собственные адреса сервера: подключение с них — это сам сервер, файрвол его не касается. */
+function fw_own_addrs(): array
+{
+    run(['ip', '-o', 'addr', 'show'], $out);
+    preg_match_all('/\sinet6?\s+([0-9a-fA-F:.]+)\//', (string) $out, $m);
+    return array_values(array_unique(array_map('strtolower', $m[1])));
+}
+
+function fw_in_net(string $ip, string $net, int $bits): bool
+{
+    $a = ip2long($ip);
+    $n = ip2long($net);
+    if ($a === false || $n === false || $bits < 1 || $bits > 32) {
+        return false;
+    }
+    $mask = -1 << (32 - $bits);
+    return ($a & $mask) === ($n & $mask);
+}
+
+/**
+ * Кто сейчас подключён к портам, которые файрвол закроет, не с самого сервера.
+ * $ss — вывод «ss -H -tn state established»; $ports — [порт => название]. Возвращает [[port, name, ip, kind]], kind: docker | lan | net.
+ */
+function fw_peers_parse(string $ss, array $own, array $bridges, array $ports): array
+{
+    $res = [];
+    foreach (explode("\n", $ss) as $line) {
+        $c = preg_split('/\s+/', trim($line));
+        if (count($c) < 4 || !preg_match('/^(.+):(\d+)$/', $c[count($c) - 2], $l) || !preg_match('/^(.+):\d+$/', $c[count($c) - 1], $r) || !isset($ports[(int) $l[2]])) {
+            continue;
+        }
+        $ip = strtolower((string) preg_replace('/%.*$/', '', trim($r[1], '[]')));
+        $ip = strpos($ip, '::ffff:') === 0 ? substr($ip, 7) : $ip;
+        if ($ip === '::1' || strpos($ip, '127.') === 0 || in_array($ip, $own, true) || filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            continue;
+        }
+        $kind = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false ? 'lan' : 'net';
+        foreach ($bridges as $b) {
+            if (fw_in_net($ip, $b[0], $b[1])) {
+                $kind = 'docker';
+            }
+        }
+        $res[(int) $l[2] . '|' . $ip] = ['port' => (int) $l[2], 'name' => (string) $ports[(int) $l[2]], 'ip' => $ip, 'kind' => $kind];
+    }
+    return array_values($res);
+}
+
+/**
+ * Как сейчас отвечают сайты, если спросить их у самого сервера: [домен => код ответа]. Запросы идут пачками, чтобы сотня сайтов
+ * проверялась за секунды; $deadline — момент, после которого новые пачки не начинаются.
+ */
+function fw_probe_sites(?array $only = null, float $deadline = 0.0): array
+{
+    $jobs = [];
+    foreach (load_sites(false) as $s) {
+        $d = (string) ($s['domain'] ?? '');
+        if ($d === '' || $d === '_' || strpos($d, '*') !== false || ($only !== null && !in_array($d, $only, true)) || isset($jobs[$d])) {
+            continue;
+        }
+        $ssl = !empty($s['ssl']);
+        $ip = '127.0.0.1';
+        foreach ((array) ($s['listens'] ?? []) as $l) {
+            if ($l[1] === $ssl && preg_match('/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/', $l[0], $m)) {
+                $ip = $m[1];
+                break;
+            }
+        }
+        $port = $ssl ? 443 : 80;
+        $jobs[$d] = ['curl', '-q', '-s', '-k', '--max-time', '12', '--connect-timeout', '4', '-A', 'DewiarPanel-Firewall/1.0', '--resolve', "$d:$port:$ip",
+            '-o', '/dev/null', '-w', '%{http_code}', ($ssl ? 'https' : 'http') . "://$d/"];
+        if (count($jobs) >= 300) {
+            break;
+        }
+    }
+    $res = [];
+    foreach (array_chunk($jobs, 12, true) as $chunk) {
+        if ($deadline > 0 && microtime(true) > $deadline) {
+            break;
+        }
+        $run = [];
+        foreach ($chunk as $d => $cmd) {
+            $p = @proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, '/', ['PATH' => (string) getenv('PATH'), 'LC_ALL' => 'C']);
+            if (is_resource($p)) {
+                $run[$d] = [$p, $pipes[1]];
+            }
+        }
+        foreach ($run as $d => $x) {
+            $res[$d] = (int) trim((string) stream_get_contents($x[1]));
+            fclose($x[1]);
+            proc_close($x[0]);
+        }
+    }
+    return $res;
+}
+
+/** Оценка ответа сайта: 2 — отвечает (2xx, 3xx), 1 — отвечает отказом (4xx), 0 — ошибка сервера или молчание. */
+function fw_rank(int $code): int
+{
+    return $code >= 200 && $code < 400 ? 2 : ($code >= 400 && $code < 500 ? 1 : 0);
+}
+
+/** Сайты, которые стали отвечать хуже: [домен => [было, стало]]. */
+function fw_worse(array $before, array $after): array
+{
+    $bad = [];
+    foreach ($after as $d => $code) {
+        if (isset($before[$d]) && fw_rank((int) $code) < fw_rank((int) $before[$d])) {
+            $bad[$d] = [(int) $before[$d], (int) $code];
+        }
+    }
+    return $bad;
 }
 
 /**
@@ -4843,18 +4975,55 @@ function sec_fw_on(): void
     if (!$plan['allow']) {
         fail('Не удалось определить открытые порты, файрвол не включён.');
     }
+    $before = fw_probe_sites();
+    echo 'До включения: сайтов проверено ' . count($before) . ', отвечают ' . count(array_filter($before, function ($c) {
+        return fw_rank((int) $c) === 2;
+    })) . ".\n";
     foreach ($plan['allow'] as $p) {
         run(['ufw', 'allow', $p['port'] . '/' . $p['proto']], $o);
     }
+    foreach ($plan['bridges'] as $br) { // контейнеры Docker — программы этого же сервера: их связь с сервером остаётся как была
+        run(['ufw', 'allow', 'in', 'on', $br], $o);
+    }
+    $kept = [];
+    $warn = [];
+    foreach ($plan['peers'] as $x) {
+        if ($x['kind'] === 'lan') {
+            run(['ufw', 'allow', 'from', $x['ip'], 'to', 'any', 'port', (string) $x['port'], 'proto', 'tcp'], $o);
+            $kept[] = "Порт {$x['port']} ({$x['name']}) оставлен открытым для {$x['ip']}: с этого адреса вашей сети сейчас есть подключение.";
+        } elseif ($x['kind'] === 'net') {
+            $warn[] = "ВНИМАНИЕ: к порту {$x['port']} ({$x['name']}) сейчас подключён адрес из интернета {$x['ip']}. Новые подключения оттуда не пройдут. Если это ваша программа, откройте ей порт: «Открыть порт», поле «Только для адреса».";
+        }
+    }
     run(['ufw', 'default', 'deny', 'incoming'], $o);
     run(['ufw', 'default', 'allow', 'outgoing'], $o);
-    // Страховка: если после включения панель окажется недоступна, файрвол сам выключится через 3 минуты.
+    // Страховка: если после включения панель окажется недоступна, файрвол сам выключится. На время проверки сайтов запас больше.
     run(['systemctl', 'stop', 'dewiar-fw-rollback.timer'], $o);
-    run(['systemd-run', '--on-active=180', '--unit', 'dewiar-fw-rollback', which(['ufw']), 'disable'], $o);
+    run(['systemd-run', '--on-active=300', '--unit', 'dewiar-fw-rollback', which(['ufw']), 'disable'], $o);
     if (run(['ufw', '--force', 'enable'], $out) !== 0) {
         run(['systemctl', 'stop', 'dewiar-fw-rollback.timer'], $o);
         fail("Файрвол не включился:\n$out");
     }
+    sleep(2);
+    $after = fw_probe_sites(null, microtime(true) + 70);
+    $bad = fw_worse($before, $after);
+    if ($bad) { // один неудачный ответ ещё не вывод: спрашиваем эти сайты второй раз
+        sleep(3);
+        $bad = fw_worse($before, fw_probe_sites(array_keys($bad), microtime(true) + 40));
+    }
+    if ($bad) {
+        run(['ufw', 'disable'], $o);
+        run(['systemctl', 'stop', 'dewiar-fw-rollback.timer'], $o);
+        $lines = [];
+        foreach (array_slice($bad, 0, 12, true) as $d => $x) {
+            $lines[] = "  $d: было {$x[0]}, стало " . ($x[1] ?: 'нет ответа');
+        }
+        fail("ФАЙРВОЛ ВЫКЛЮЧЕН ОБРАТНО, сервер работает как до включения.\n\nПосле включения стали отвечать хуже (" . count($bad) . "):\n" . implode("\n", $lines)
+            . (count($bad) > 12 ? "\n  и ещё " . (count($bad) - 12) : '')
+            . "\n\nСкорее всего, эти сайты обращаются к базе или службе не через 127.0.0.1, а по сетевому адресу. Нажмите «Объяснить с ИИ» под этим текстом: помощник посмотрит, по какому адресу эти сайты подключаются к базе.");
+    }
+    run(['systemctl', 'stop', 'dewiar-fw-rollback.timer'], $o);
+    run(['systemd-run', '--on-active=180', '--unit', 'dewiar-fw-rollback', which(['ufw']), 'disable'], $o);
     echo "Файрвол включён. Открыты порты: " . implode(', ', array_map(function ($p) {
         return $p['port'] . '/' . $p['proto'];
     }, $plan['allow'])) . ".\n";
@@ -4863,17 +5032,43 @@ function sec_fw_on(): void
             return $p['port'] . ' (' . $p['name'] . ')';
         }, $plan['close'])) . ".\n";
     }
+    if ($plan['bridges']) {
+        echo 'Программы в Docker обращаются к серверу как раньше (мосты: ' . implode(', ', $plan['bridges']) . ").\n";
+    }
+    echo implode("\n", array_merge($kept, $warn)) . ($kept || $warn ? "\n" : '');
+    $skipped = count($before) - count(array_intersect_key($after, $before));
+    echo 'После включения: ' . ($skipped > 0 ? 'проверено сайтов ' . (count($before) - $skipped) . ' из ' . count($before) . ', они отвечают' : 'все сайты (' . count($before) . ') отвечают') . " как до включения.\n";
     echo "\nВАЖНО: в течение 3 минут нажмите «Подтвердить, всё работает».\nЕсли подтверждения не будет, файрвол выключится сам. Так вы не потеряете доступ к серверу.\n";
     exit(0);
 }
 
 function sec_fw_port(string $action, string $spec): void
 {
-    if (!preg_match('~^(\d{1,5})/(tcp|udp)$~', $spec, $m) || (int) $m[1] < 1 || (int) $m[1] > 65535) {
+    if (!preg_match('~^(\d{1,5})/(tcp|udp)(?:@([0-9a-fA-F:.]{2,45}(?:/\d{1,3})?))?$~', $spec, $m) || (int) $m[1] < 1 || (int) $m[1] > 65535) {
         fail('Порт указывается так: 8080/tcp');
     }
-    if ($action === 'deny' && $m[2] === 'tcp' && in_array((int) $m[1], sshd_conf()['ports'], true)) {
-        fail('Это порт SSH. Закрыв его, вы потеряете доступ к серверу.');
+    if (($m[3] ?? '') !== '') { // правило для одного адреса или сети
+        if (filter_var(explode('/', $m[3])[0], FILTER_VALIDATE_IP) === false || $action === 'deny') {
+            fail('Адрес указывается так: 192.168.1.46 или 192.168.1.0/24');
+        }
+        $rule = ['allow', 'from', $m[3], 'to', 'any', 'port', $m[1], 'proto', $m[2]];
+        $rc = run(array_merge(['ufw'], $action === 'delete' ? ['--force', 'delete'] : [], $rule), $out);
+        echo trim((string) $out), "\n", $rc === 0 && $action === 'allow' ? "Порт {$m[1]}/{$m[2]} открыт только для {$m[3]}.\n" : '';
+        exit($rc === 0 ? 0 : 1);
+    }
+    $spec = $m[1] . '/' . $m[2];
+    if ($action !== 'allow' && $m[2] === 'tcp') { // правила, без которых вы потеряете доступ к серверу или к самой панели, кнопкой не снимаются
+        $panelPort = preg_match('/^(.*):(\d+)$/', trim((string) @file_get_contents(PANEL_LISTEN)), $pl) && strpos($pl[1], '127.') !== 0 ? (int) $pl[2] : 0;
+        $byDomain = trim((string) @file_get_contents(PANEL_DOMAIN)) !== '';
+        if (in_array((int) $m[1], sshd_conf()['ports'], true)) {
+            fail('Это порт SSH. Закрыв его, вы потеряете доступ к серверу.');
+        }
+        if ((int) $m[1] === $panelPort && !$byDomain) {
+            fail('Через этот порт открывается сама панель. Закрыв его, вы потеряете к ней доступ.');
+        }
+        if ($byDomain && in_array((int) $m[1], [80, 443], true)) {
+            fail('Через этот порт открываются сайты и сама панель (она работает по доменному имени). Закрыв его, вы потеряете к ней доступ.');
+        }
     }
     $rc = run($action === 'delete' ? ['ufw', '--force', 'delete', 'allow', $spec] : ['ufw', $action, $spec], $out);
     echo trim((string) $out), "\n";

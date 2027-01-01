@@ -456,7 +456,9 @@ function page_security_fw(): void
     if ($op === '!csrf') {
         $result = [1, 'Сессия устарела, обновите страницу'];
     } elseif ($op === 'allow') {
-        $result = helper(['sec-fw-allow', preg_replace('/\s+/', '', (string) ($_POST['port'] ?? '')) . '/' . (($_POST['proto'] ?? '') === 'udp' ? 'udp' : 'tcp')]);
+        $from = preg_replace('/\s+/', '', (string) ($_POST['from'] ?? ''));
+        $result = helper(['sec-fw-allow', preg_replace('/\s+/', '', (string) ($_POST['port'] ?? '')) . '/' . (($_POST['proto'] ?? '') === 'udp' ? 'udp' : 'tcp') . ($from !== '' ? '@' . $from : '')]);
+        audit('sec_fw_allow', (string) ($_POST['port'] ?? '') . ($from !== '' ? ' для ' . $from : ''), $result[0] === 0);
     }
     $aud = helper_json(['sec-audit']);
     ob_start();
@@ -474,7 +476,7 @@ function page_security_fw(): void
         }, $ps));
     };
     if ($fw['active'] && $fw['pending']) {
-        echo '<section class="panel advice warn"><h2>Подтвердите, что всё работает</h2><p>Файрвол включён. Проверьте, что сайты открываются и вы по-прежнему подключаетесь по SSH. Если не подтвердить в течение 3 минут, файрвол выключится сам.</p><p>'
+        echo '<section class="panel advice warn"><h2>Подтвердите, что всё работает</h2><p>Файрвол включён. Сайты панель уже проверила сама: все отвечают как до включения. Осталось убедиться, что панель открывается у вас и, если пользуетесь, что работают SSH и FTP. Если не подтвердить в течение 3 минут, файрвол выключится сам.</p><p>'
             . action_btn('primary', 'sec_fw_confirm', '', 'Подтвердить, всё работает', 'Оставить файрвол включённым', 'Автоматическое выключение будет отменено, файрвол останется включённым.') . '</p></section>';
     }
     echo '<section class="panel"><h2>Файрвол <span class="badge ' . ($fw['active'] ? 'ok">Включён' : 'warn">Выключен') . '</span></h2>';
@@ -488,28 +490,58 @@ function page_security_fw(): void
                     return $p['port'] . ' (' . $p['name'] . ')';
                 }, $a['plan']['close']))) . '</dd>';
             }
-            echo '</dl><p>' . action_btn('primary', 'sec_fw_on', '', 'Включить файрвол', 'Включить файрвол', 'Панель откроет используемые порты и закроет остальные. После включения у вас будет 3 минуты, чтобы подтвердить, что всё работает. Без подтверждения файрвол выключится сам, доступ к серверу вы не потеряете.')
-                . '</p><p class="muted">Сайты на самом сервере продолжат обращаться к базам данных: закрывается только доступ снаружи.</p>';
+            if (!empty($a['plan']['bridges'])) {
+                echo '<dt>Docker</dt><dd>Программы в контейнерах обращаются к серверу как раньше <span class="muted">(мосты: ' . e(implode(', ', $a['plan']['bridges'])) . ')</span></dd>';
+            }
+            $peers = [];
+            foreach ((array) ($a['plan']['peers'] ?? []) as $x) {
+                if ($x['kind'] === 'lan') {
+                    $peers[] = 'порт ' . (int) $x['port'] . ' (' . e($x['name']) . ') останется открыт для <b class="mono">' . e($x['ip']) . '</b>: этот адрес вашей сети сейчас подключён';
+                } elseif ($x['kind'] === 'net') {
+                    $peers[] = '<span class="badge warn">Внимание</span> к порту ' . (int) $x['port'] . ' (' . e($x['name']) . ') сейчас подключён адрес из интернета <b class="mono">' . e($x['ip']) . '</b>. После включения он подключиться не сможет';
+                }
+            }
+            if ($peers) {
+                echo '<dt>Кто подключён к базам сейчас</dt><dd>' . implode('<br>', $peers) . '</dd>';
+            }
+            foreach ($a['plan']['close'] as $p) {
+                if (strpos((string) $p['proc'], 'docker') === 0) {
+                    echo '<dt>Порт ' . (int) $p['port'] . '</dt><dd><span class="badge warn">Не закроется</span> порт опубликован контейнером Docker, такие порты идут мимо файрвола. Закройте его в настройках контейнера: публикация вида <span class="mono">127.0.0.1:' . (int) $p['port'] . ':' . (int) $p['port'] . '</span>.</dd>';
+                }
+            }
+            echo '</dl><ol class="steps"><li>Панель запомнит, как сейчас отвечает каждый сайт.</li><li>Включит файрвол и через пару секунд спросит все сайты заново.</li>'
+                . '<li>Если хоть один стал отвечать хуже, она сразу выключит файрвол обратно и назовёт этот сайт.</li><li>Если все отвечают как раньше, у вас будет 3 минуты, чтобы нажать «Подтвердить». Без подтверждения файрвол выключится сам.</li></ol><p>'
+                . action_btn('primary', 'sec_fw_on', '', 'Включить файрвол', 'Включить файрвол', 'Панель проверит все сайты до и после включения и сама вернёт всё назад, если хоть один станет отвечать хуже. Затем у вас будет 3 минуты, чтобы подтвердить, что всё работает. Без подтверждения файрвол выключится сам. Проверка сайтов занимает до минуты.')
+                . '</p><p class="muted">Связь сайтов с базами и приложениями внутри сервера файрвол не затрагивает: закрывается только доступ с других машин. Если базой на этом сервере пользуется другая машина, которая сейчас не подключена, после включения откройте ей порт: «Открыть порт», поле «Только для адреса».</p>';
         }
     } else {
-        echo '<table><thead><tr><th>Порт или служба</th><th>Правило</th><th>Откуда</th><th></th></tr></thead><tbody>';
+        echo '<div class="scroll-x"><table><thead><tr><th>Порт или служба</th><th>Правило</th><th>Откуда</th><th></th></tr></thead><tbody>';
         foreach ($fw['rules'] as $r) {
             $simple = preg_match('~^\d{1,5}/(tcp|udp)$~', $r['to']) && $r['action'] === 'ALLOW' && stripos($r['from'], 'Anywhere') === 0 && strpos($r['from'], 'v6') === false;
+            $one = preg_match('~^\d{1,5}/(tcp|udp)$~', $r['to']) && $r['action'] === 'ALLOW' && preg_match('~^[0-9a-fA-F:.]{2,45}(/\d{1,3})?$~', $r['from']);
+            if (preg_match('~^Anywhere on ((?:docker\d+|br-[0-9a-f]{12}))$~', $r['to'], $bm)) {
+                $r['to'] = 'всё с моста Docker ' . $bm[1];
+                $r['from'] = 'программы в контейнерах';
+            }
             echo '<tr><td class="mono">' . e($r['to']) . '</td><td><span class="badge ' . ($r['action'] === 'ALLOW' ? 'ok">Разрешён' : 'none">Закрыт') . '</span></td><td>' . e(str_replace('Anywhere', 'отовсюду', $r['from'])) . '</td><td class="right">'
-                . ($simple ? action_btn('', 'sec_fw_delete', $r['to'], 'Закрыть', 'Закрыть порт ' . $r['to'], 'Разрешение для порта ' . $r['to'] . ' будет удалено, снаружи он станет недоступен.') : '') . '</td></tr>';
+                . ($simple ? action_btn('', 'sec_fw_delete', $r['to'], 'Закрыть', 'Закрыть порт ' . $r['to'], 'Разрешение для порта ' . $r['to'] . ' будет удалено, снаружи он станет недоступен.') : '')
+                . ($one ? action_btn('', 'sec_fw_delete', $r['to'] . '@' . $r['from'], 'Закрыть', 'Закрыть порт ' . $r['to'] . ' для ' . $r['from'], 'Адрес ' . $r['from'] . ' больше не сможет подключаться к порту ' . $r['to'] . '.') : '') . '</td></tr>';
         }
-        echo '</tbody></table><form method="post" action="?p=security&amp;t=fw" class="inline" style="margin-top:18px">' . csrf_field() . '<input type="hidden" name="op" value="allow">'
+        echo '</tbody></table></div><form method="post" action="?p=security&amp;t=fw" class="inline" style="margin-top:18px">' . csrf_field() . '<input type="hidden" name="op" value="allow">'
             . '<label>Открыть порт <input name="port" inputmode="numeric" pattern="[0-9]{1,5}" required placeholder="8080" style="width:110px"></label><label>Протокол <select name="proto"><option>tcp</option><option>udp</option></select></label>'
+            . '<label>Только для адреса <input name="from" pattern="[0-9a-fA-F:./]{2,49}" placeholder="для всех" style="width:170px" title="Необязательно. Например 192.168.1.46 или 192.168.1.0/24"></label>'
             . '<button class="btn primary" type="submit">Открыть</button></form><p>'
             . action_btn('danger', 'sec_fw_off', '', 'Выключить файрвол', 'Выключить файрвол', 'Все порты сервера снова станут доступны снаружи. Правила сохранятся и вернутся при включении.') . '</p>';
     }
-    echo '</section><section class="panel"><h2>Что сервер слушает</h2><table><thead><tr><th>Порт</th><th>Программа</th><th>Принимает с</th><th>Оценка</th></tr></thead><tbody>';
+    echo '</section><section class="panel"><h2>Что сервер слушает</h2><div class="scroll-x"><table><thead><tr><th>Порт</th><th>Программа</th><th>Принимает с</th><th>Оценка</th></tr></thead><tbody>';
     foreach ($a['ports'] as $p) {
         $risk = $p['proto'] === 'tcp' && in_array($p['port'], [3306, 5432, 6379, 11211, 27017, 9200, 2375, 5984], true);
         echo '<tr><td class="mono">' . (int) $p['port'] . '/' . e($p['proto']) . '</td><td>' . e($p['proc'] !== '' ? $p['proc'] : '—') . '</td><td>' . e($p['addr']) . '</td><td>'
-            . ($risk ? ($fw['active'] ? '<span class="badge ok">Закрыт файрволом</span>' : '<span class="badge bad">Не должен быть открыт</span> ' . ai_ask_btn('На сервере порт ' . (int) $p['port'] . ' (' . $p['proc'] . ') принимает подключения с адреса «' . $p['addr'] . '», файрвол выключен. Проверь, действительно ли он доступен не только самому серверу, кому он нужен, и предложи, как закрыть его безопасно: настройкой самой программы или файрволом. Менять что-либо только после моего подтверждения.', 'small')) : '<span class="muted">обычный</span>') . '</td></tr>';
+            . ($risk ? ($fw['active'] ? (($only = implode(', ', array_column(array_filter($fw['rules'], function ($r) use ($p) {
+                return $r['to'] === $p['port'] . '/tcp' && $r['action'] === 'ALLOW' && preg_match('~^[0-9a-fA-F:.]{2,45}(/\d{1,3})?$~', $r['from']);
+            }), 'from'))) !== '' ? '<span class="badge ok">Открыт только для ' . e($only) . '</span>' : '<span class="badge ok">Закрыт файрволом</span>') : '<span class="badge bad">Не должен быть открыт</span> ' . ai_ask_btn('На сервере порт ' . (int) $p['port'] . ' (' . $p['proc'] . ') принимает подключения с адреса «' . $p['addr'] . '», файрвол выключен. Проверь, действительно ли он доступен не только самому серверу, кому он нужен, и предложи, как закрыть его безопасно: настройкой самой программы или файрволом. Менять что-либо только после моего подтверждения.', 'small')) : '<span class="muted">обычный</span>') . '</td></tr>';
     }
-    echo '</tbody></table><p class="muted" style="margin-top:12px">Показаны порты, доступные не только самому серверу. Если сервер стоит за роутером, снаружи видны лишь те из них, что проброшены на роутере.</p></section>';
+    echo '</tbody></table></div><p class="muted" style="margin-top:12px">Показаны порты, доступные не только самому серверу. Если сервер стоит за роутером, снаружи видны лишь те из них, что проброшены на роутере.</p></section>';
     layout('Безопасность', 'security-fw', (string) ob_get_clean(), 'Файрвол закрывает снаружи всё, кроме нужных портов. <a href="?p=help#protect">Как это работает и чем страхуется</a>');
 }
 
