@@ -1530,8 +1530,8 @@ button.edge-btn { border: 0; background: none; padding: 0; cursor: pointer; font
 .ladybug .w { transform-box: view-box; transform-origin: 16px 11px; transition: transform .28s cubic-bezier(.3, 1.6, .5, 1); }
 .ladybug .w path { fill: var(--bad-solid); }
 .ladybug .w circle { fill: currentColor; stroke: none; }
-.edge-btn.bug:hover .w.l, .edge-btn.bug:focus-visible .w.l { transform: rotate(24deg); }
-.edge-btn.bug:hover .w.r, .edge-btn.bug:focus-visible .w.r { transform: rotate(-24deg); }
+.edge-btn.bug:hover .w.l, .edge-btn.bug:focus-visible .w.l { transform: rotate(11deg); }
+.edge-btn.bug:hover .w.r, .edge-btn.bug:focus-visible .w.r { transform: rotate(-11deg); }
 .edge-btn.idea:hover svg, .edge-btn.idea:focus-visible svg { filter: drop-shadow(0 0 6px var(--warn-solid)); }
 @media (prefers-reduced-motion: reduce) { .ladybug .w, .edge-btn { transition: none; } }
 

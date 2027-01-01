@@ -337,7 +337,8 @@ function traps_tick(): void
             $e['n']++;
             $e['last'] = $hit['t'];
             if (!$own && !$e['blocked'] && $e['n'] >= TRAPS_BLOCK_AFTER && !empty($c['block']) && $mode === 'block' && count($st['blocks']) < TRAPS_MAX_HOUR
-                && guard_can_block()[0] && !guard_good_bot($ip, $st['bots']) && screen_block_do($ip, '', 'trap') === null) {
+                && guard_can_block()[0] && !guard_good_bot($ip, $st['bots']) && screen_block_do($ip, '', 'trap', guard_repeat($ip)[0]) === null) {
+                $hit['hours'] = guard_repeat($ip, true)[0];
                 $e['blocked'] = $now;
                 $st['blocks'][] = $now;
                 $hit['blocked'] = true;
@@ -355,7 +356,7 @@ function traps_tick(): void
             }
             $b = TRAPS_BAITS[$hit['bait']];
             guard_tell("🪤 Ловушка на {$hit['site']}: $ip пришёл за {$hit['path']} и унёс подделку ({$b[3]})."
-                . (!empty($hit['blocked']) ? ' Это уже не первая приманка: адрес заблокирован на ' . SCREEN_BLOCK_HOURS . ' ч.' : '') . "\nОтчёт: «Безопасность» → «Ловушки».");
+                . (!empty($hit['blocked']) ? ' Это уже не первая приманка: адрес заблокирован на ' . guard_hours_text((int) ($hit['hours'] ?? SCREEN_BLOCK_HOURS)) . '.' : '') . "\nОтчёт: «Безопасность» → «Ловушки».");
             $st['told'][] = $now;
             $st['ips'][$ip]['told'] = $now;
         }
@@ -431,10 +432,14 @@ function traps_canary(string $login, string $ip): void
     }
     $hits = json_decode((string) @file_get_contents(TRAPS_DIR . '/hits.json'), true) ?: [];
     $own = !filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) || in_array($ip, guard_admin_ips(), true);
-    $blocked = !$own && !empty($c['block']) && guard_cfg()['mode'] === 'block' && guard_can_block()[0] && screen_block_do($ip, '', 'trap') === null;
+    $hrs = guard_repeat($ip)[0];
+    $blocked = !$own && !empty($c['block']) && guard_cfg()['mode'] === 'block' && guard_can_block()[0] && screen_block_do($ip, '', 'trap', $hrs) === null;
+    if ($blocked) {
+        guard_repeat($ip, true);
+    }
     $hits[] = ['t' => time(), 'ip' => $ip, 'site' => 'панель', 'path' => 'вход в панель', 'bait' => 'canary', 'm' => 'POST', 'ua' => '', 'own' => $own] + ($blocked ? ['blocked' => true] : []);
     file_put_contents(TRAPS_DIR . '/hits.json', json_encode(array_slice($hits, -TRAPS_KEEP), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
-    guard_tell("🪤 Наживку прочитали и использовали: с адреса $ip пробовали войти в панель под логином из подделки." . ($blocked ? ' Адрес заблокирован на ' . SCREEN_BLOCK_HOURS . ' ч.' : '')
+    guard_tell("🪤 Наживку прочитали и использовали: с адреса $ip пробовали войти в панель под логином из подделки." . ($blocked ? ' Адрес заблокирован на ' . guard_hours_text($hrs) . '.' : '')
         . "\nЛогин ненастоящий, войти под ним нельзя.");
 }
 

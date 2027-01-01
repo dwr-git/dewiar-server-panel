@@ -31,6 +31,7 @@ const GUARD_ACTIVE = 180;     // источник считается дейст�
 const GUARD_QUIET = 300;      // атака считается законченной после стольких секунд без действующих нарушителей
 const GUARD_MAX_HOUR = 20;    // блокировок в час, не больше
 const GUARD_MAX_ACTIVE = 100; // блокировок стража одновременно, не больше
+const GUARD_STEPS = [4, 24, 168]; // часы блокировки: первый раз, повторно, в третий раз и дальше
 const GUARD_KEEP = 200;       // сколько отчётов хранить
 const GUARD_KINDS = ['brute' => 'подбор пароля', 'scan' => 'поиск уязвимостей', 'flood' => 'шквал запросов'];
 // Поисковые роботы, которых страж не закрывает, если их имя подтверждается обратным и прямым запросом DNS
@@ -83,6 +84,38 @@ function guard_freed(?string $add = null): array
 }
 
 /** Чем страж может блокировать: [можно ли, пояснение]. */
+/**
+ * Нарастающая блокировка. Первый раз адрес закрывается на 4 часа; если он попадается снова в течение 30 дней —
+ * на сутки, в третий раз и дальше — на неделю. Возвращает [часы, который раз]. $commit — записать, что блокировка сделана.
+ */
+function guard_repeat(string $ip, bool $commit = false): array
+{
+    $file = GUARD_DIR . '/repeat.json';
+    $all = json_decode((string) @file_get_contents($file), true) ?: [];
+    $e = isset($all[$ip]) && (int) $all[$ip][1] > time() - 30 * 86400 ? $all[$ip] : [0, 0];
+    $n = (int) $e[0];
+    $hours = GUARD_STEPS[min($n, count(GUARD_STEPS) - 1)];
+    if ($commit) {
+        $all[$ip] = [$n + 1, time()];
+        foreach ($all as $k => $v) {
+            if ((int) $v[1] < time() - 30 * 86400) {
+                unset($all[$k]);
+            }
+        }
+        if (!is_dir(GUARD_DIR)) {
+            @mkdir(GUARD_DIR, 0700, true);
+        }
+        @file_put_contents($file, json_encode(array_slice($all, -5000, null, true)), LOCK_EX);
+    }
+    return [$hours, $n + 1];
+}
+
+/** «4 ч», «сутки», «неделю»: на сколько закрыт адрес. */
+function guard_hours_text(int $h): string
+{
+    return $h >= 168 ? 'неделю' : ($h >= 24 ? 'сутки' : "$h ч");
+}
+
 function guard_can_block(): array
 {
     $cs = crowdsec_status();
@@ -226,7 +259,7 @@ function guard_close(array $ep): array
     if ($ep['mode'] === 'block' && $total > 0 && $blocked === $total) {
         $ep['result'] = 'beaten';
         $head = 'атака отбита';
-        $what = 'Все нарушители закрыты: ' . guard_plural($blocked, 'адрес', 'адреса', 'адресов') . ' на ' . SCREEN_BLOCK_HOURS . ' ч.';
+        $what = 'Все нарушители закрыты: ' . guard_plural($blocked, 'адрес', 'адреса', 'адресов') . '. Впервые попавшиеся — на ' . SCREEN_BLOCK_HOURS . ' ч, повторные — на сутки или неделю.';
     } elseif ($blocked > 0) {
         $ep['result'] = 'partly';
         $head = 'атака закончилась';
@@ -343,7 +376,7 @@ function guard_tick(): void
         guard_event($ep, 'start', 'Началась атака на ' . guard_sites_text($ep) . ': ' . guard_kinds_text($ep) . '.');
         guard_tell("🛡 Страж: началась атака\nСайты: " . guard_sites_text($ep) . "\nЧто вижу: " . guard_kinds_text($ep) . ".\n"
             . ($ep['mode'] !== 'block' ? 'Режим «только сообщать»: блокировок не делаю. Откройте «Экран».'
-                : ($can ? 'Закрываю нарушителей на ' . SCREEN_BLOCK_HOURS . ' ч.' : "Закрыть не могу. $canText")));
+                : ($can ? 'Закрываю нарушителей: впервые на ' . SCREEN_BLOCK_HOURS . ' ч, повторных на сутки и дольше.' : "Закрыть не могу. $canText")));
     }
 
     // Блокировки: только в режиме block, только подтверждённых и ещё не закрытых, в пределах рамок
@@ -377,17 +410,19 @@ function guard_tick(): void
                     guard_tell("⚠️ Страж: нарушителей слишком много\nСайты: " . guard_sites_text($ep) . "\nЯ закрыл " . guard_plural(count($st['blocks']), 'адрес', 'адреса', 'адресов')
                         . " за час и остановился: это мой предел, чтобы не закрыть лишнего. Похоже на распределённую атаку.\nОткройте «Экран»: дальше решать вам.");
                 }
-            } elseif (($err = screen_block_do($ip, '', 'guard')) !== null) {
+            } elseif (($err = screen_block_do($ip, '', 'guard', guard_repeat($ip)[0])) !== null) {
                 $skip = 'Не получилось: ' . mb_substr($err, 0, 200);
             }
             if ($skip === '') {
+                [$hrs, $nth] = guard_repeat($ip, true);
                 $src['blocked_at'] = $now;
-                $src['until'] = $now + SCREEN_BLOCK_HOURS * 3600;
+                $src['until'] = $now + $hrs * 3600;
+                $src['nth'] = $nth;
                 $src['skip'] = '';
                 $st['blocks'][] = $now;
                 $active++;
                 guard_event($ep, 'block', "Закрыт $ip" . ($r['cc'] !== '' ? " ({$r['cc']})" : '') . ': ' . (GUARD_KINDS[$r['label']] ?? $r['label']) . ', ' . guard_plural((int) $r['hits'], 'запрос', 'запроса', 'запросов')
-                    . ', ' . (int) $r['e4'] . ' отказов. До ' . date('H:i', $src['until']) . '.');
+                    . ', ' . (int) $r['e4'] . ' отказов. ' . ($nth > 1 ? "Попался уже $nth-й раз: закрыт на " . guard_hours_text($hrs) . ', до ' . date('d.m H:i', $src['until']) : 'До ' . date('H:i', $src['until'])) . '.');
             } elseif ($src['skip'] !== $skip) {
                 $src['skip'] = $skip;
                 guard_event($ep, 'skip', "Не закрыт $ip: $skip");

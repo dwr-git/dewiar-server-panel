@@ -1088,8 +1088,9 @@ function screen_trust(string $ip, bool $on): void
  * Блокирует адрес или подсеть на SCREEN_BLOCK_HOURS часов. Возвращает null при удаче или текст причины, почему нельзя.
  * $who — кто блокирует: '' (человек с экрана) или 'guard' (страж): это видно в списке заблокированных.
  */
-function screen_block_do(string $target, string $client = '', string $who = ''): ?string
+function screen_block_do(string $target, string $client = '', string $who = '', int $hours = SCREEN_BLOCK_HOURS): ?string
 {
+    $hours = max(1, min(24 * 30, $hours));
     $target = trim($target);
     $isRange = strpos($target, '/') !== false;
     $ip = $isRange ? explode('/', $target, 2)[0] : $target;
@@ -1115,11 +1116,11 @@ function screen_block_do(string $target, string $client = '', string $who = ''):
     $cs = crowdsec_status();
     if (!empty($cs['active']) && which(['cscli'])) {
         $arg = $isRange ? ['-r', $target] : ['-i', $target];
-        $rc = run(array_merge(['cscli', 'decisions', 'add'], $arg, ['-d', SCREEN_BLOCK_HOURS . 'h', '-R', $who === 'guard' ? 'dewiar: страж' : 'dewiar: экран']), $out);
+        $rc = run(array_merge(['cscli', 'decisions', 'add'], $arg, ['-d', $hours . 'h', '-R', $who === 'guard' ? 'dewiar: страж' : ($who === 'trap' ? 'dewiar: ловушка' : 'dewiar: экран')]), $out);
         if ($rc !== 0) {
             return "CrowdSec не принял блокировку:\n" . mb_substr(trim((string) $out), -300);
         }
-        screen_remember_block($target, 'crowdsec', $who);
+        screen_remember_block($target, 'crowdsec', $who, $hours);
         return null;
     }
     if (!which(['ufw'])) {
@@ -1133,7 +1134,7 @@ function screen_block_do(string $target, string $client = '', string $who = ''):
     if ($rc !== 0) {
         return "Файрвол не принял правило:\n" . mb_substr(trim((string) $out), -300);
     }
-    screen_remember_block($target, 'ufw', $who);
+    screen_remember_block($target, 'ufw', $who, $hours);
     return null;
 }
 
@@ -1170,10 +1171,10 @@ function screen_blocks_save(array $l): void
     @chmod($f, 0600);
 }
 
-function screen_remember_block(string $target, string $via, string $who = ''): void
+function screen_remember_block(string $target, string $via, string $who = '', int $hours = SCREEN_BLOCK_HOURS): void
 {
     $l = screen_blocks();
-    $l[$target] = ['until' => time() + SCREEN_BLOCK_HOURS * 3600, 'at' => time(), 'via' => $via, 'who' => $who];
+    $l[$target] = ['until' => time() + $hours * 3600, 'at' => time(), 'via' => $via, 'who' => $who];
     screen_blocks_save($l);
 }
 
