@@ -4686,11 +4686,31 @@ function fw_diag(array $paths = ['/usr/sbin/iptables', '/sbin/iptables']): array
             return ['link', 'Программа iptables — это ссылка, которая ведёт в никуда: ' . implode(' → ', $chain) . ' (последнего файла нет).'];
         }
         $rc = run([$p, '-V'], $o);
+        if ($rc !== 0 && preg_match('/initialize nft|Protocol not supported|can.t initialize iptables table/i', (string) $o)) {
+            return ['kernel', "Программа $p есть, но ядро системы не даёт ей доступ к фильтру соединений. Её ответ: " . mb_substr(trim((string) preg_replace('/\s+/', ' ', (string) $o)), 0, 200) . "\n" . fw_diag_kernel()];
+        }
         return $rc !== 0
             ? ['run', "Программа $p есть, но не запускается (код $rc): " . mb_substr(trim((string) $o), 0, 300)]
             : ['other', "Сама программа iptables исправна ($p отвечает: " . mb_substr(trim((string) $o), 0, 80) . '), причина в другом.'];
     }
     return ['none', 'На сервере нет программы iptables, а ufw работает через неё.'];
+}
+
+/** Почему ядро не подключает фильтр соединений: по признакам, которые можно проверить, ничего не меняя. */
+function fw_diag_kernel(string $root = ''): string
+{
+    $rel = trim((string) @file_get_contents("$root/proc/sys/kernel/osrelease"));
+    $how = 'Перезагрузите сервер: «Сервер» → «Службы», внизу страницы «Перезагрузить сервер». После перезагрузки включите файрвол снова.';
+    if (trim((string) @file_get_contents("$root/proc/sys/kernel/modules_disabled")) === '1') {
+        return 'Причина: в системе запрещена загрузка модулей ядра (kernel.modules_disabled = 1). Запрет действует до перезагрузки и включается настройкой в /etc/sysctl.conf или /etc/sysctl.d: пока она там, файрвол работать не будет.';
+    }
+    if ($rel !== '' && !is_dir("$root/lib/modules/$rel")) {
+        return "Причина: сервер работает на ядре $rel, а его модулей на диске уже нет (папки /lib/modules/$rel нет). Так бывает, когда систему обновили, а сервер после этого не перезагрузили. $how";
+    }
+    if (is_file("$root/var/run/reboot-required")) {
+        return "Вероятная причина: система обновлена и ждёт перезагрузки. $how";
+    }
+    return 'Причину панель определить не смогла: модули ядра ' . ($rel !== '' ? "$rel " : '') . 'на месте, загрузка модулей разрешена, перезагрузки система не просит.';
 }
 
 /** Проверка до включения: запускается ли ufw вообще. Что можно починить безопасно, чинит. Пустая строка — всё в порядке. */
@@ -4709,6 +4729,14 @@ function fw_preflight(bool $fix): string
         }
     }
     $apt = which(['apt-get']) !== null && !rpm_os();
+    if ($fix && $kind === 'kernel' && which(['modprobe'])) { // подключить штатный модуль ядра безопасно: это то же, что ядро сделало бы само
+        run(['modprobe', 'nfnetlink'], $o);
+        run(['modprobe', 'nf_tables'], $o);
+        if (run(['ufw', 'status'], $out) === 0) {
+            echo "Подключён модуль ядра nf_tables, ufw запускается.\n";
+            return '';
+        }
+    }
     if ($fix && $apt && in_array($kind, ['none', 'link'], true)) {
         putenv('DEBIAN_FRONTEND=noninteractive');
         if ($kind === 'link' && which(['update-alternatives'])) {
