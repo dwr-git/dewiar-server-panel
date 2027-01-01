@@ -686,7 +686,7 @@ function ai_ask(array $c, array $msgs, bool $hasImages): array
         $textPart = ['type' => 'text', 'text' => $m['content'] !== '' ? $m['content'] : 'Посмотри изображение.'];
         $msgs[$i] = ['role' => $m['role'], 'content' => $anthropic ? array_merge($parts, [$textPart]) : array_merge([$textPart], $parts)];
     }
-    $system = ai_system_prompt((bool) $c['exec'], (string) ($c['_panel'] ?? ''));
+    $system = isset($c['_system']) ? (string) $c['_system'] : ai_system_prompt((bool) $c['exec'], (string) ($c['_panel'] ?? ''));
     [$model, $extra] = ai_model_parse((string) $c['model']);
     if ($anthropic) {
         $url = $c['base'] . '/messages';
@@ -1242,6 +1242,60 @@ function ai_admin_pass(string $login, string $pass): string
     return '';
 }
 
+/**
+ * Окно «Спросить» на страницах панели: короткий ответ по справке текущей страницы.
+ * Модель здесь ничего не выполняет и сервера не видит: ей передаются вопрос и текст справки панели, больше ничего.
+ */
+function ai_quick(): void
+{
+    $in = stdin_json();
+    $c = ai_cfg();
+    $json = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
+    if ($c['provider'] === '' || $c['model'] === '') {
+        echo json_encode(['ok' => false, 'error' => 'ИИ-помощник ещё не подключён: «ИИ-помощник» → «Подключение».'], $json);
+        return;
+    }
+    $q = trim(mb_substr((string) ($in['q'] ?? ''), 0, 1500));
+    if ($q === '') {
+        echo json_encode(['ok' => false, 'error' => 'Напишите вопрос.'], $json);
+        return;
+    }
+    $title = trim(mb_substr((string) preg_replace('/[^\p{L}\p{N} .,:«»()\-]/u', '', (string) ($in['title'] ?? '')), 0, 80));
+    $c['exec'] = false;
+    $c['_system'] = "Ты — справочный помощник внутри Dewiar Server Panel, панели управления веб-сервером. Отвечай на языке вопроса, коротко (обычно до восьми предложений), простыми словами, "
+        . "для человека, который не пользуется терминалом. Ты НЕ выполняешь команды и не видишь сервер: не пиши команды для терминала и блоки кода для выполнения, не говори, что ты что-то сделал или проверил. "
+        . "Называй разделы и кнопки панели так, как они названы в справке. Если для ответа нужно посмотреть на сервер или что-то на нём сделать, скажи открыть раздел «ИИ-помощник»: там помощник умеет это с разрешения человека. "
+        . "Отвечай только о панели и управлении сервером и сайтами; на посторонние вопросы вежливо откажи одной фразой. Если в справке нет ответа, так и скажи, не выдумывай кнопок и разделов.\n\n"
+        . "Человек сейчас на странице «" . ($title !== '' ? $title : 'панель') . "». Справка панели по этой странице:\n" . mb_substr((string) ($in['context'] ?? ''), 0, 9000);
+    $msgs = [];
+    foreach (array_slice((array) ($in['history'] ?? []), -6) as $m) {
+        $text = trim(mb_substr((string) ($m['content'] ?? ''), 0, 1500));
+        if ($text !== '') {
+            $role = ($m['role'] ?? '') === 'assistant' ? 'assistant' : 'user';
+            if ($msgs && $msgs[count($msgs) - 1]['role'] === $role) {
+                $msgs[count($msgs) - 1]['content'] .= "\n\n" . $text;
+            } else {
+                $msgs[] = ['role' => $role, 'content' => $text, 'images' => []];
+            }
+        }
+    }
+    if ($msgs && $msgs[count($msgs) - 1]['role'] === 'user') {
+        $msgs[count($msgs) - 1]['content'] .= "\n\n" . $q;
+    } else {
+        $msgs[] = ['role' => 'user', 'content' => $q, 'images' => []];
+    }
+    if ($msgs[0]['role'] !== 'user') {
+        array_shift($msgs);
+    }
+    $r = ai_ask($c, $msgs, false);
+    if (empty($r['ok'])) {
+        echo json_encode(['ok' => false, 'error' => mb_substr((string) ($r['error'] ?? 'Модель не ответила.'), 0, 400)], $json);
+        return;
+    }
+    $text = trim((string) preg_replace('/```run[ \t]*\r?\n.*?```/s', '', (string) $r['text'])); // команд это окно не выполняет и не показывает
+    echo json_encode(['ok' => true, 'text' => mb_substr($text !== '' ? $text : 'Для этого откройте раздел «ИИ-помощник»: там помощник может посмотреть на сервер с вашего разрешения.', 0, 4000)], $json);
+}
+
 const AI_RUN_DIR = '/run/dewiar-ai';
 
 /** Отмечает, что этот процесс работает на диалог: по этой отметке кнопка «Остановить» находит, что прервать. */
@@ -1500,6 +1554,9 @@ function ai_dispatch(string $cmd): bool
             return true;
         case 'ai-exec':
             ai_exec();
+            return true;
+        case 'ai-quick':
+            ai_quick();
             return true;
         case 'ai-stop':
             ai_stop((string) ($GLOBALS['argv'][2] ?? ''));

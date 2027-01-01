@@ -402,6 +402,21 @@ function ai_api(string $do): void
         return;
     }
     $in = json_decode((string) file_get_contents('php://input'), true) ?: [];
+    if ($do === 'quick') { // окно «Спросить»: ответ по справке текущей страницы, без выполнения команд и без записи в диалоги
+        $p = preg_replace('/[^a-z0-9_]/', '', (string) ($in['p'] ?? 'overview'));
+        $t = preg_replace('/[^a-z0-9_]/', '', (string) ($in['t'] ?? ''));
+        $art = PAGE_HELP[$t !== '' ? "$p-$t" : $p] ?? (PAGE_HELP[$p] ?? 'overview');
+        ob_start();
+        help_body();
+        $html = (string) ob_get_clean();
+        $ctx = preg_match('~<section class="panel help" id="' . preg_quote((string) $art, '~') . '">(.*?)</section>~s', $html, $m) ? $m[1] : '';
+        $ctx = trim((string) preg_replace('/[ \t]+/', ' ', html_entity_decode(strip_tags((string) preg_replace('~</(p|li|h2|h3|tr)>~', "\n", $ctx)), ENT_QUOTES | ENT_HTML5)));
+        @set_time_limit(200);
+        $r = json_decode(helper(['ai-quick'], (string) json_encode(['q' => (string) ($in['q'] ?? ''), 'title' => (string) ($in['title'] ?? ''), 'context' => $ctx, 'history' => (array) ($in['history'] ?? [])],
+            JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE))[1], true);
+        ai_json(is_array($r) ? $r : ['ok' => false, 'error' => 'Помощник не ответил.']);
+        return;
+    }
     $chat = ai_chat_load((string) ($in['chat'] ?? '')) ?? ai_chat_new();
 
     if ($do === 'send') {

@@ -199,8 +199,6 @@ function layout(string $title, string $active, string $body, string $intro = '')
       <button class="btn icon-btn" type="submit" name="theme" value="<?= $dark ? 'light' : 'dark' ?>" title="<?= $dark ? 'Светлая тема' : 'Тёмная тема' ?>" aria-label="<?= $dark ? 'Включить светлую тему' : 'Включить тёмную тему' ?>"><?= icon($dark ? 'sun' : 'moon', $dark ? 'amber' : 'violet', 22) ?></button>
     </form>
     <?php if (can('viewer')): ?>
-    <a class="btn icon-btn" href="?p=feedback&amp;new=bug&amp;from=<?= $fbFrom ?>" title="Сообщить об ошибке" aria-label="Сообщить об ошибке"><?= icon('bug', 'rose', 22) ?></a>
-    <a class="btn icon-btn" href="?p=feedback&amp;new=idea&amp;from=<?= $fbFrom ?>" title="Предложить идею" aria-label="Предложить идею"><?= icon('bulb', 'amber', 22) ?></a>
     <a class="fb-new" id="fb-new" href="?p=feedback"<?= $fbNew ? '' : ' hidden' ?>>Сообщение разработчика<?= $fbNew > 1 ? ': ' . $fbNew : '' ?></a>
     <?php endif; ?>
   </div>
@@ -220,6 +218,23 @@ function layout(string $title, string $active, string $body, string $intro = '')
   <?php if ($intro !== ''): ?><p class="intro"><?= $intro ?></p><?php endif; ?>
   <?= $body ?>
 </main>
+<?php if (can('viewer')): // жук и лампочка у правого края: остаются на месте при прокрутке ?>
+<div class="edge-rail" role="group" aria-label="Сообщить разработчику">
+  <a class="edge-btn bug" href="?p=feedback&amp;new=bug&amp;from=<?= $fbFrom ?>" title="Что-то не так? Сообщить об ошибке" aria-label="Сообщить об ошибке"><svg class="ladybug" width="28" height="28" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 7.4C12.6 5.4 11.4 4 9.6 3.6M19 7.4c.4-2 1.6-3.4 3.4-3.8"></path><path d="M7.6 14.6 4 12.6M6.8 19H3M8 23.4l-3.2 2.2M24.4 14.6l3.6-2M25.2 19H29M24 23.4l3.2 2.2"></path><path d="M10.6 11.4a5.5 5.5 0 0 1 10.8 0z" fill="currentColor"></path><g class="w l"><path d="M15.4 11.2C10 11.2 7 14.6 7 19.2c0 5 3.6 9 8.4 9.4z"></path><circle cx="11.7" cy="16.9" r="1.6"></circle><circle cx="12.1" cy="22.6" r="1.4"></circle></g><g class="w r"><path d="M16.6 11.2c5.4 0 8.4 3.4 8.4 8 0 5-3.6 9-8.4 9.4z"></path><circle cx="20.3" cy="16.9" r="1.6"></circle><circle cx="19.9" cy="22.6" r="1.4"></circle></g></svg></a>
+  <a class="edge-btn idea" href="?p=feedback&amp;new=idea&amp;from=<?= $fbFrom ?>" title="Есть идея? Предложить" aria-label="Предложить идею"><?= icon('bulb', 'amber', 24) ?></a>
+</div>
+<?php endif; ?>
+<?php if (can('admin') && $activeGroup !== 'ai' && !empty(helper_json_cached(['ai-get'], 60)['data']['configured'])): // окно «Спросить»: отвечает подключённый ИИ по справке этой страницы ?>
+<button type="button" class="ask-open" id="ask-open" aria-haspopup="dialog" aria-controls="ask-win"><?= icon('ai', 'violet', 22) ?><span>Спросить</span></button>
+<section class="ask-win" id="ask-win" role="dialog" aria-label="Спросить о панели" hidden data-title="<?= e($title) ?>">
+  <header><span class="ask-ico"><?= icon('ai', 'violet', 24) ?></span><div><b>Спросить о панели</b><small>Отвечает ваш ИИ-помощник по справке этой страницы. Команд не выполняет</small></div><button type="button" class="btn icon-btn" id="ask-close" aria-label="Закрыть">×</button></header>
+  <div class="ask-log" id="ask-log" aria-live="polite"><p class="ask-msg bot">Спросите о том, что видите на этой странице: что значит надпись, что делает кнопка, с чего начать.</p>
+    <div class="ask-chips"><button type="button">Что можно сделать на этой странице?</button><button type="button">С чего здесь начать?</button><button type="button">Чего здесь стоит опасаться?</button></div></div>
+  <form id="ask-form"><input id="ask-input" maxlength="1500" placeholder="Ваш вопрос об этой странице" aria-label="Ваш вопрос" autocomplete="off"><button class="btn primary" type="submit" aria-label="Отправить">→</button></form>
+  <footer><span>ИИ может ошибаться</span><a href="?p=ai">Открыть помощника: он видит сервер</a></footer>
+</section>
+<script src="<?= e(asset('ask.js')) ?>" defer></script>
+<?php endif; ?>
 <dialog id="search" aria-label="Быстрый поиск">
   <input id="search-input" type="search" placeholder="Раздел, настройка, домен или вопрос…" aria-label="Что найти" autocomplete="off">
   <ul id="search-list"></ul>
