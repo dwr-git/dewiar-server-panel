@@ -209,9 +209,9 @@ function page_security_iso(): void
 
 function page_security_vuln(): void
 {
-    $res = helper_json(['security']);
+    $res = helper_json_cached(['security'], 120, 86400); // сбор занимает до десятков секунд: страница его не ждёт
     ob_start();
-    echo sec_tabs('vuln');
+    echo sec_tabs('vuln') . stale_note($res);
     if (isset($res['error'])) {
         echo '<p class="alert">' . nl2br(e($res['error'])) . '</p>';
         layout('Безопасность', 'security-vuln', (string) ob_get_clean());
@@ -419,10 +419,10 @@ function sec_checks(array $a, array $vuln, array $iso = []): array
 
 function page_security_check(): void
 {
-    $aud = helper_json(['sec-audit']);
-    $vuln = helper_json_cached(['security'], 600);
+    $aud = helper_json_cached(['sec-audit'], 30, 86400);
+    $vuln = helper_json_cached(['security'], 600, 86400);
     ob_start();
-    echo sec_tabs('');
+    echo sec_tabs('') . stale_note(!empty($aud['stale']) ? $aud : $vuln);
     if (isset($aud['error'])) {
         echo '<p class="alert">' . nl2br(e($aud['error'])) . '</p>';
         layout('Безопасность', 'security', (string) ob_get_clean());

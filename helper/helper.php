@@ -2516,6 +2516,35 @@ function pkg_of(?string $bin): ?string
     return trim(explode(':', (string) $o)[0]) ?: null;
 }
 
+/**
+ * Вывод «apt list --upgradable». Команда занимает секунды, а нужна на нескольких страницах, поэтому ответ запоминается,
+ * пока не изменились установленные пакеты, списки репозиториев или их настройки. По времени ответ не устаревает раньше,
+ * чем изменится хоть что-то из этого, но дольше шести часов не живёт.
+ */
+function apt_upgradable(): string
+{
+    $key = function (): string {
+        $k = [];
+        foreach (['/var/lib/dpkg/status', '/var/lib/apt/lists', '/etc/apt/sources.list', '/etc/apt/sources.list.d'] as $f) {
+            clearstatcache(true, $f);
+            $k[] = (string) @filemtime($f);
+        }
+        return implode(':', $k);
+    };
+    $file = '/var/lib/dewiar-checks/apt-upgradable.json';
+    $c = json_decode((string) @file_get_contents($file), true);
+    if (is_array($c) && ($c['key'] ?? '') === $key() && time() - (int) ($c['time'] ?? 0) < 21600) {
+        return (string) ($c['out'] ?? '');
+    }
+    run(['apt', 'list', '--upgradable'], $o);
+    if (!is_dir(dirname($file))) {
+        @mkdir(dirname($file), 0755, true);
+    }
+    @file_put_contents($file, json_encode(['key' => $key(), 'time' => time(), 'out' => (string) $o], JSON_INVALID_UTF8_SUBSTITUTE), LOCK_EX);
+    @chmod($file, 0600);
+    return (string) $o;
+}
+
 function pkg_origin(?string $pkg): ?string
 {
     if (!$pkg || run(['apt-cache', 'policy', $pkg], $o) !== 0) {
@@ -2598,7 +2627,7 @@ function security_report(): array
     }
 
     if (which(['apt'])) {
-        run(['apt', 'list', '--upgradable'], $o);
+        $o = apt_upgradable();
         $all = [];
         foreach (explode("\n", (string) $o) as $line) {
             if (preg_match('~^([a-z0-9.+\-]+)/\S+\s+(\S+)\s+\S+\s+\[upgradable from: ([^\]]+)\]~', $line, $m)) {
@@ -5073,7 +5102,7 @@ function sec_audit(): array
     $auto = (string) @file_get_contents('/etc/apt/apt.conf.d/20auto-upgrades');
     $secUpd = 0;
     if (which(['apt'])) {
-        run(['apt', 'list', '--upgradable'], $o);
+        $o = apt_upgradable();
         $secUpd = preg_match_all('/^\S+\/\S*security\S*\s/m', (string) $o);
     }
     $cfg = is_file(PANEL_CFG) ? (require PANEL_CFG) : [];

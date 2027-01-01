@@ -273,7 +273,12 @@ function form_result(?array $result): string
     if (!$result) {
         return '';
     }
-    cache_clear();
+    cache_clear(false); // лёгкие данные сбрасываем, а тяжёлые проверки пересобираем в фоне: следующая страница их не ждёт
+    foreach ([['security'], ['sec-audit']] as $heavy) {
+        if (is_file(cache_file($heavy))) {
+            cache_refresh_bg($heavy);
+        }
+    }
     return '<section class="panel"><p class="' . ($result[0] === 0 ? 'ok-msg' : 'alert') . '">' . ($result[0] === 0 ? 'Выполнено.' : 'Не выполнено.') . '</p><pre class="code">' . e($result[1]) . '</pre>'
         . ($result[0] !== 0 && trim((string) $result[1]) !== '' ? '<p class="explain">' . ai_explain_btn("Действие в панели Dewiar Server Panel не выполнилось (раздел «" . (string) ($_GET['p'] ?? '') . "»). Вот что ответил сервер:\n\n" . mb_substr(trim((string) $result[1]), -1800) . "\n\nОбъясни простыми словами, что это значит и что мне сделать.") . '</p>' : '') . '</section>';
 }

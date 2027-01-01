@@ -102,13 +102,13 @@ function page_overview(): void
     $sites = helper_json(['sites']);
     $services = helper_json(['services']);
 
-    $sec = helper_json_cached(['security'], 600);
+    $sec = helper_json_cached(['security'], 600, 86400);
     $certUrgent = 0;
     foreach ($sites['data'] ?? [] as $site) {
         $certUrgent += in_array(cert_state($site)[0], ['bad', 'warn'], true) ? 1 : 0;
     }
     [$secBad, $secWarn] = isset($sec['data']) ? security_counts($sec['data']) : [0, 0];
-    $aud = helper_json_cached(['sec-audit'], 600);
+    $aud = helper_json_cached(['sec-audit'], 600, 86400);
     if (isset($aud['data'])) {
         foreach (sec_checks($aud['data'], $sec['data'] ?? [], helper_json_cached(['iso'], 600)['data'] ?? []) as $ch) {
             if (!in_array($ch[4] ?? '', ['vuln'], true)) { // уязвимости уже посчитаны выше
@@ -147,7 +147,7 @@ function page_overview(): void
     }));
 
     ob_start();
-    $pu = helper_json_cached(['panel-update-check'], 21600);
+    $pu = helper_json_cached(['panel-update-check'], 21600, 604800);
     if (!empty($pu['data']['latest']) && version_compare($pu['data']['latest'], DSP_VERSION, '>')) {
         echo '<p class="banner">Доступна новая версия панели: <b>' . e($pu['data']['latest']) . '</b>. <a href="?p=settings#update">Обновить в один клик</a></p>';
     }

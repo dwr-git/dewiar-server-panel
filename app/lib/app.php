@@ -129,12 +129,28 @@ function helper_json(array $args): array
 }
 
 /** Ответ помощника с кешем на $ttl секунд (для тяжёлых проверок на главной). */
-function helper_json_cached(array $args, int $ttl): array
+function cache_file(array $args): string
 {
-    $file = cfg()['data_dir'] . '/cache-' . preg_replace('/[^a-z0-9]+/', '-', implode('-', $args)) . '.json';
-    if (is_file($file) && time() - filemtime($file) < $ttl) {
+    return cfg()['data_dir'] . '/cache-' . preg_replace('/[^a-z0-9]+/', '-', implode('-', $args)) . '.json';
+}
+
+/**
+ * Ответ помощника с запоминанием. Свежий ($ttl секунд) отдаётся сразу. Если задан $stale и ответ старше $ttl, но моложе $stale,
+ * он тоже отдаётся сразу (с пометкой stale — возраст в секундах), а новый собирается в фоне: страница не ждёт тяжёлую проверку,
+ * которая занимает десятки секунд. Ждать приходится только когда ответа нет совсем.
+ */
+function helper_json_cached(array $args, int $ttl, int $stale = 0): array
+{
+    $file = cache_file($args);
+    clearstatcache(true, $file);
+    $age = is_file($file) ? time() - (int) filemtime($file) : PHP_INT_MAX;
+    if ($age < max($ttl, $stale)) {
         $d = json_decode((string) file_get_contents($file), true);
         if (is_array($d)) {
+            if ($age >= $ttl) {
+                cache_refresh_bg($args);
+                return ['data' => $d, 'stale' => $age];
+            }
             return ['data' => $d];
         }
     }
@@ -143,6 +159,36 @@ function helper_json_cached(array $args, int $ttl): array
         @file_put_contents($file, json_encode($res['data']), LOCK_EX);
     }
     return $res;
+}
+
+/** Собрать ответ помощника заново в фоне и положить в память. Второй такой же сбор, пока идёт первый, не запускается. */
+function cache_refresh_bg(array $args): void
+{
+    $file = cache_file($args);
+    $lock = $file . '.lock';
+    clearstatcache(true, $lock);
+    if (is_file($lock) && time() - (int) filemtime($lock) < 180) {
+        return;
+    }
+    @touch($lock);
+    $cmd = implode(' ', array_map('escapeshellarg', array_merge(cfg()['helper_cmd'], $args)));
+    $new = escapeshellarg($file . '.new');
+    // Новый ответ заменяет прежний одним переименованием и только если помощник завершился успешно.
+    $p = @proc_open(['sh', '-c', "($cmd > $new 2>/dev/null && mv -f $new " . escapeshellarg($file) . ') >/dev/null 2>&1 &'],
+        [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    if (is_resource($p)) {
+        proc_close($p);
+    }
+}
+
+/** Пометка «данные собраны N минут назад, новые уже собираются» для ответа из памяти. */
+function stale_note(array $res): string
+{
+    if (empty($res['stale'])) {
+        return '';
+    }
+    $m = (int) round($res['stale'] / 60);
+    return '<p class="muted stale-note">Показаны данные, собранные ' . ($m >= 90 ? (int) round($m / 60) . ' ч' : max(1, $m) . ' мин') . ' назад. Новые уже собираются: обновите страницу через несколько секунд.</p>';
 }
 
 /**

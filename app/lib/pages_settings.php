@@ -123,7 +123,7 @@ function page_settings(): void
     echo form_result($result);
 
     if ($admin) {
-    $pu = helper_json_cached(['panel-update-check'], 21600);
+    $pu = helper_json_cached(['panel-update-check'], 21600, 604800);
     $latest = $pu['data']['latest'] ?? null;
     echo '<section class="panel" id="update"><h2>Обновление панели</h2>';
     if (!$latest) {
