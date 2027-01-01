@@ -376,9 +376,66 @@ function ai_step_lock(string $id, float $wait = 0)
     return $h ?: null;
 }
 
+/**
+ * Диалог одним текстовым файлом: вопросы, ответы, команды и их вывод по порядку. Нужен, чтобы показать ход работы тому, кто
+ * помогает разобраться. Файл скачивает сам человек; панель его никуда не отправляет.
+ */
+function ai_export_md(array $chat, string $model): string
+{
+    $fence = function (string $t): string { // вывод команд идёт в блоке из четырёх кавычек; такие же внутри текста разрываем
+        return "````\n" . str_replace('````', '` ` ` `', rtrim($t)) . "\n````\n";
+    };
+    $cut = function (string $t): string {
+        return mb_strlen($t) > 30000 ? mb_substr($t, 0, 20000) . "\n\n[… середина вывода пропущена, всего " . mb_strlen($t) . " знаков …]\n\n" . mb_substr($t, -8000) : $t;
+    };
+    $states = ['ran' => 'выполнена', 'denied' => 'отклонена вами, не выполнялась', 'disabled' => 'не выполнена: доступ к серверу выключен'];
+    $md = '# Диалог с ИИ-помощником: ' . trim((string) ($chat['title'] ?? 'без названия')) . "\n\n"
+        . 'Dewiar Server Panel ' . DSP_VERSION . ' · модель ' . ($model !== '' ? $model : 'не указана') . ' · выгружено ' . date('d.m.Y H:i') . "\n\n"
+        . "> Пароли, ключи, токены и адреса почты в этом файле скрыты. Маскировка работает с запасом: иногда вместе с паролем скрывается и остаток обычной строки. Имена сайтов, адреса серверов и пути остались как есть: посмотрите файл перед тем, как кому-то его отправлять.\n";
+    foreach ((array) ($chat['messages'] ?? []) as $m) {
+        $role = (string) ($m['role'] ?? '');
+        $text = (string) ($m['content'] ?? '');
+        if ($role === 'user') {
+            $md .= "\n## Вы\n\n" . trim($text) . "\n" . (!empty($m['files']) ? "\n[приложено файлов: " . count((array) $m['files']) . "]\n" : '');
+        } elseif ($role === 'assistant') {
+            $text = trim((string) preg_replace('/```run[ \t]*\r?\n[\s\S]*?```/', '', $text));
+            $md .= $text !== '' ? "\n## Помощник\n\n$text\n" : '';
+        } elseif ($role === 'note') {
+            $md .= "\n_Отметка панели: " . trim($text) . "_\n";
+        } elseif ($role === 'tool') {
+            $state = (string) ($m['state'] ?? 'ran');
+            $md .= "\n### Команда — " . ($states[$state] ?? $state) . ($state === 'ran' ? ', код ' . (int) ($m['rc'] ?? 0) . (!empty($m['confirmed']) ? ', подтверждена вами' : ', без вопроса (только чтение или разрешённый режим)') : '') . "\n\n"
+                . $fence('$ ' . (string) ($m['cmd'] ?? ''));
+            if ($state === 'ran') {
+                $md .= trim($text) === '' ? "\nВывода нет.\n" : "\nВывод (строк: " . (substr_count(rtrim($text), "\n") + 1) . "):\n\n" . $fence($cut($text));
+            }
+        }
+    }
+    [$rc, $clean] = helper(['scrub'], $md); // та же маскировка, что в других выгрузках; без неё файл не отдаём
+    return $rc === 0 && trim((string) $clean) !== '' ? (string) $clean : '';
+}
+
 /** Запросы страницы диалога. */
 function ai_api(string $do): void
 {
+    if ($do === 'export') { // скачать диалог файлом: только владельцу диалога
+        $chat = can('admin') ? ai_chat_load((string) ($_GET['c'] ?? '')) : null;
+        $md = $chat ? ai_export_md($chat, (string) (helper_json(['ai-get'])['data']['model'] ?? '')) : '';
+        if ($md === '') {
+            http_response_code(404);
+            header('Content-Type: text/plain; charset=utf-8');
+            echo $chat ? 'Не удалось подготовить файл: помощник панели не ответил.' : 'Диалог не найден.';
+            return;
+        }
+        audit('ai_export', (string) $chat['id'], true);
+        header('Content-Type: text/markdown; charset=utf-8');
+        header('Content-Disposition: attachment; filename="dewiar-dialog-' . date('Ymd-Hi') . '.md"');
+        header('X-Content-Type-Options: nosniff');
+        header('Cache-Control: no-store');
+        header('Content-Length: ' . strlen($md));
+        echo $md;
+        return;
+    }
     if ($do === 'file') { // показ прикреплённого изображения его владельцу
         $meta = ai_file_meta((string) ($_GET['id'] ?? ''));
         if (!$meta || $meta['kind'] !== 'image') {
@@ -699,6 +756,8 @@ function page_ai(): void
             . ($chat && !empty($chat['allow']) ? '<form method="post" action="?p=ai" class="ai-del">' . csrf_field() . '<input type="hidden" name="op" value="chat_allow_clear"><input type="hidden" name="id" value="' . e((string) $chat['id']) . '">'
                 . '<button class="btn" type="submit" title="' . e(implode("\n", (array) $chat['allow'])) . '">Снова спрашивать (' . count((array) $chat['allow']) . ')</button></form>' : '')
             . ($chat && !empty($chat['messages']) ? $del((string) $chat['id'], 'Удалить диалог', 'btn danger', 'Удалить этот диалог? Вернуть его будет нельзя.') : '')
+            . '<a class="btn" id="ai-export" href="?p=ai&amp;do=export&amp;c=' . e((string) ($chat['id'] ?? '')) . '"' . ($chat && !empty($chat['messages']) ? '' : ' hidden')
+                . ' title="Файл с вопросами, командами и их выводом по порядку. Пароли и ключи в нём скрыты. Файл скачивается к вам: панель его никуда не отправляет.">Скачать диалог</a>'
             . '<a class="btn" href="?p=ai">Новый диалог</a></div>';
         echo '<section class="ai-chat" id="ai-chat"><div class="ai-log" id="ai-log" aria-live="polite"></div>'
             . '<div class="ai-empty" id="ai-empty"><div class="ai-orb" aria-hidden="true"><span></span></div><h2>Чем помочь с сервером?</h2><p class="muted">'

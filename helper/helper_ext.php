@@ -1209,6 +1209,9 @@ function ext_dispatch(string $cmd, array $argv): bool
         case 'diag-bundle':
             echo json_encode(diag_bundle(stdin_json()), $json);
             return true;
+        case 'scrub': // текст со входа с теми же скрытыми паролями, ключами и токенами, что в остальных выгрузках панели
+            echo scrub((string) stream_get_contents(STDIN));
+            return true;
         case 'users':
             $u = [];
             foreach (users_read() as $login => $x) {

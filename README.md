@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/dwr-git/dewiar-server-panel/main/ge
 
 ![Главная страница](docs/home.png)
 
-> **Версия 0.64.9.** На 1 января 2027 года панель установлена на 71 сервере и ведёт 105 сайтов: Ubuntu 22.04, 24.04 и 26.04,
+> **Версия 0.64.10.** На 1 января 2027 года панель установлена на 71 сервере и ведёт 105 сайтов: Ubuntu 22.04, 24.04 и 26.04,
 > Debian 12 и 13. Проверка независимым центром кибербезопасности запланирована на январь 2027 года.
 > Перед установкой на важный сервер сделайте резервную копию: панель работает с правами root. Для своих сайтов панель бесплатна,
 > условия в разделе [«Лицензия»](#лицензия).
@@ -393,7 +393,7 @@ curl -fsSL https://raw.githubusercontent.com/dwr-git/dewiar-server-panel/main/ge
 
 A minute later the installer prints the address, login and password. Everything else happens in the browser.
 
-> **Version 0.64.9.** As of 1 January 2027 the panel is installed on 71 servers and manages 105 sites: Ubuntu 22.04, 24.04 and 26.04,
+> **Version 0.64.10.** As of 1 January 2027 the panel is installed on 71 servers and manages 105 sites: Ubuntu 22.04, 24.04 and 26.04,
 > Debian 12 and 13. A review by an independent cybersecurity centre is planned for January 2027.
 > Back up an important server before installing: the panel works with root rights. It is free for your own sites;
 > see [License](#license).

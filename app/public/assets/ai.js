@@ -232,6 +232,8 @@
         if (res.chat && res.chat !== chatId) {
           chatId = res.chat;
           history.replaceState(null, '', '?p=ai&c=' + chatId);
+          var ex = document.getElementById('ai-export'); // у нового диалога появился номер: теперь его можно скачать
+          if (ex) { ex.href = '?p=ai&do=export&c=' + chatId; ex.hidden = false; }
         }
         cb(res);
       });
