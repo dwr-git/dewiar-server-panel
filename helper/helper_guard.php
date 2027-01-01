@@ -123,11 +123,11 @@ function guard_can_block(): array
         return [true, 'через CrowdSec'];
     }
     if (!which(['ufw'])) {
-        return [false, 'На сервере нет ни файрвола ufw, ни CrowdSec: блокировать нечем. Включите файрвол: «Безопасность» → «Защита сервера».'];
+        return [false, 'На сервере нет ни файрвола ufw, ни CrowdSec: блокировать нечем. Включите файрвол: «Безопасность» → «Файрвол».'];
     }
     run(['ufw', 'status'], $o);
     if (!preg_match('/^Status:\s*active/mi', (string) $o)) {
-        return [false, 'Файрвол выключен, поэтому блокировки не подействуют. Включите его: «Безопасность» → «Защита сервера».'];
+        return [false, 'Файрвол выключен, поэтому блокировки не подействуют. Включите его: «Безопасность» → «Файрвол».'];
     }
     return [true, 'правилами файрвола'];
 }
@@ -476,6 +476,15 @@ function guard_spawn(): void
         return;
     }
     $self = is_file('/usr/local/sbin/dewiar-helper') ? ['/usr/local/sbin/dewiar-helper'] : [PHP_BINARY, $_SERVER['SCRIPT_FILENAME']];
+    // Цикл должен пережить того, кто его запустил. Таймер панели — служба systemd: когда она завершается, systemd завершает
+    // и всё, что она запустила в фоне. Поэтому цикл получает собственную единицу systemd; nohup остаётся для систем без systemd.
+    if (which(['systemd-run'])) {
+        $unit = 'dewiar-guard-' . time();
+        if (run(array_merge(['systemd-run', '--no-block', '--collect', '--quiet', '--unit', $unit], $self, ['guard-loop']), $o) === 0
+            || run(array_merge(['systemd-run', '--no-block', '--quiet', '--unit', $unit . 'b'], $self, ['guard-loop']), $o) === 0) {
+            return;
+        }
+    }
     run(['sh', '-c', 'nohup ' . implode(' ', array_map('escapeshellarg', array_merge($self, ['guard-loop']))) . ' >/dev/null 2>&1 &'], $o);
 }
 
