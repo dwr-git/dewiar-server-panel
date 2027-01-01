@@ -139,7 +139,7 @@ function nav_groups(): array
         'mail' => ['Почта', 'mail', 'sky', ['mail' => 'Почта']],
         'services' => ['Сервер', 'server', 'orange', ['services' => 'Службы', 'processes' => 'Процессы', 'cron' => 'Планировщик', 'docker' => 'Docker', 'components' => 'Компоненты', 'snapshot' => 'Слепок сервера', 'servers' => 'Мои серверы']],
         'tools' => ['Инструменты', 'tools', 'amber', ['tools' => 'Инструменты']],
-        'security' => ['Безопасность', 'shield', 'rose', ['security' => 'Проверка защиты', 'security-guard' => 'Страж', 'security-traps' => 'Ловушки', 'security-vuln' => 'Уязвимости', 'security-fw' => 'Файрвол', 'security-bans' => 'Блокировки', 'security-iso' => 'Изоляция сайтов', 'scan' => 'Проверка файлов']],
+        'security' => ['Безопасность', 'shield', 'rose', ['security' => 'Проверка защиты', 'security-live' => 'Атаки', 'security-guard' => 'Страж', 'security-traps' => 'Ловушки', 'security-vuln' => 'Уязвимости', 'security-fw' => 'Файрвол', 'security-bans' => 'Блокировки', 'security-iso' => 'Изоляция сайтов', 'scan' => 'Проверка файлов']],
         'settings' => ['Настройки', 'settings', 'violet', ['settings' => 'Панель', 'alerts' => 'Оповещения', 'users' => 'Пользователи', 'apikeys' => 'API', 'feedback' => 'Обращения', 'help' => 'Справка']],
     ];
     foreach ($g as $k => $grp) {

@@ -97,7 +97,9 @@ function screen_shell(): string
         . '<b class="scr-corner c1"></b><b class="scr-corner c2"></b><b class="scr-corner c3"></b><b class="scr-corner c4"></b>'
         . '<div class="scr-tip" id="scr-tip" hidden></div>'
         . '<div class="scr-map-legend"><span><i class="dot d-bad"></i>атака</span><span><i class="dot d-warn"></i>частые запросы</span>'
-        . '<span><i class="dot d-ok"></i>обычный трафик</span><span id="scr-home-leg" hidden><i class="dot d-home"></i>ваш сервер</span></div>'
+        . '<span><i class="dot d-ok"></i>обычный трафик</span><span id="scr-home-leg" hidden><i class="dot d-home"></i>ваш сервер</span>'
+        . '<span title="Каждый удар — один настоящий запрос из журнала"><i class="dot d-strike-a"></i>удар: попытка входа</span><span><i class="dot d-strike-p"></i>удар: поиск уязвимости</span>'
+        . '<span title="Источник уже заблокирован: запрос до сайта не дошёл бы"><i class="dot d-shield"></i>отбит щитом</span></div>'
         . '<div class="scr-map-empty" id="scr-map-empty" hidden>Запросов с определяемых стран за 15 минут нет</div>'
         . '<div class="scr-map-off" id="scr-map-off" hidden>' . icon('globe', 'sky', 44)
         . '<p><b>Карта не может определить страны.</b> Гео-база входит в состав панели, но её файл не найден. '

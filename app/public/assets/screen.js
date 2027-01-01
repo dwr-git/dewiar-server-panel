@@ -299,20 +299,59 @@
 
   /* ---------- Лента событий ---------- */
 
+  /* ---------- Удары: каждое новое событие ленты летит от своей страны к серверу ---------- */
+  // Рисуется только то, что есть в журнале: один удар — один настоящий запрос. Если источник уже заблокирован,
+  // удар гаснет на щите, не долетев. Источник из страны самого сервера стоит на кольце вокруг него.
+  var elStrikes = null, strikesOn = 0;
+  var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function angle(s) { var h = 2166136261; for (var i = 0; i < s.length; i++) { h = Math.imul(h ^ s.charCodeAt(i), 16777619); } return ((h >>> 0) / 4294967296) * Math.PI * 2; }
+  function launch(ev) {
+    var home = last && last.home && GEO[last.home] ? GEO[last.home] : null, g = GEO[ev.cc];
+    if (!home || calm || document.hidden || strikesOn >= 16) { return; }
+    var same = !g || ev.cc === last.home, a = angle(String(ev.ip));
+    var sx = same ? home[0] + Math.cos(a) * 52 : g[0], sy = same ? home[1] + Math.sin(a) * 34 : g[1];
+    var dx = home[0] - sx, dy = home[1] - sy, dist = Math.sqrt(dx * dx + dy * dy) || 1;
+    var blocked = (last.blocks || []).some(function (b) { return b.target === ev.ip; });
+    var stop = blocked ? Math.max(0.2, 1 - 19 / dist) : 1;
+    var cx = (sx + home[0]) / 2, cy = Math.min(sy, home[1]) - dist * 0.22 - 8, tone = ev.k === 'a' ? 'k-a' : 'k-p';
+    if (!elStrikes) { elStrikes = svg('g', { id: 'scr-strikes' }); elHome.parentNode.insertBefore(elStrikes, elHome); }
+    var tail = svg('path', { 'class': 'strike-tail ' + tone }), dot = svg('circle', { 'class': 'strike ' + tone, r: 2.8 });
+    elStrikes.appendChild(tail); elStrikes.appendChild(dot);
+    strikesOn++;
+    var t0 = performance.now(), dur = 650 + dist * 2.4;
+    function at(t) { var u = 1 - t; return [u * u * sx + 2 * u * t * cx + t * t * home[0], u * u * sy + 2 * u * t * cy + t * t * home[1]]; }
+    function step(now) {
+      var t = Math.min(1, (now - t0) / dur), p = at(t * stop), q = at(Math.max(0, t * stop - 0.14));
+      dot.setAttribute('cx', p[0].toFixed(1)); dot.setAttribute('cy', p[1].toFixed(1));
+      tail.setAttribute('d', 'M' + q[0].toFixed(1) + ' ' + q[1].toFixed(1) + 'L' + p[0].toFixed(1) + ' ' + p[1].toFixed(1));
+      if (t < 1) { requestAnimationFrame(step); return; }
+      dot.remove(); tail.remove(); strikesOn--;
+      var ring = svg('circle', { 'class': 'impact ' + (blocked ? 'shield' : tone), cx: p[0].toFixed(1), cy: p[1].toFixed(1), r: blocked ? 7 : 5 });
+      elStrikes.appendChild(ring);
+      setTimeout(function () { ring.remove(); }, 750);
+    }
+    requestAnimationFrame(step);
+  }
+  function volley(list) { // залп растягиваем на время до следующего опроса, чтобы удары шли один за другим
+    list.slice(0, 14).forEach(function (ev, i) { setTimeout(function () { launch(ev); }, 120 + i * Math.min(420, 3200 / list.length)); });
+  }
+
   function drawFeed() {
     var f = (last.feed || []).slice().reverse().slice(0, 10);
-    var first = feedSeen === null, seen = {};
+    var first = feedSeen === null, seen = {}, freshList = [];
     $('scr-feed-empty').hidden = f.length > 0;
     $('scr-feed').innerHTML = f.map(function (x, i) {
       var key = x.t + '|' + x.ip + '|' + x.url + '|' + x.st;
       var fresh = !first && !feedSeen[key];
       seen[key] = 1;
+      if (fresh || (first && i < 6)) { freshList.push(x); } // при открытии страницы показываем последние события, дальше только новые
       return '<li class="' + (x.k === 'a' ? 'k-a' : 'k-p') + (fresh ? ' new' : '') + '">'
         + '<time>' + clock(x.t) + '</time><span class="cc">' + esc(x.cc || '··') + '</span>'
         + '<span class="rq"><b>' + esc(x.m) + '</b> ' + esc(x.url) + (x.site ? ' <em>' + esc(x.site) + '</em>' : '') + '</span>'
         + '<span class="ip">' + esc(x.ip) + '</span><span class="st s' + String(x.st).charAt(0) + '">' + x.st + '</span></li>';
     }).join('');
     feedSeen = seen;
+    volley(freshList.reverse());
   }
 
   /* ---------- Таблица ---------- */

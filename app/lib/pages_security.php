@@ -50,6 +50,9 @@ function page_security(): void
         page_security_guard();
     } elseif ($t === 'traps') {
         page_security_traps();
+    } elseif ($t === 'live') { // тот же экран, что на «Главной»: здесь он стоит рядом со стражем, ловушками и блокировками
+        layout('Безопасность', 'security-live', screen_shell(), 'Кто обращается к сайтам прямо сейчас и откуда. Каждый удар на карте — настоящий запрос из журнала. Заблокировать источник можно в таблице ниже; '
+            . 'чтобы блокировал сам сервер, включите <a href="?p=security&amp;t=guard">стража</a>.');
     } else {
         page_security_check();
     }
