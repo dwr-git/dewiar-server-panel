@@ -1481,3 +1481,18 @@ pre.diff span { margin-bottom: -1.5em; }
 .pd-state[data-state="ok"] { background: var(--ok-bg); color: var(--ok); }
 .pd-state[data-state="bad"] { background: var(--bad-bg); color: var(--bad); }
 .pd-state[data-state="wait"] { background: var(--warn-bg); color: var(--warn); }
+
+/* Сертификаты: «Ждёт вашего шага» */
+.ssl-wait { border: 1.5px solid var(--warn); }
+.ssl-wait-item + .ssl-wait-item { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.ssl-wait-item .dns { margin: 10px 0 12px; }
+.ssl-wait-item .dns .rec:first-child { border-top: 0; padding-top: 0; margin-top: 0; }
+.ssl-wait-item .dns code { overflow-wrap: anywhere; }
+.ssl-wait-acts { display: flex; flex-wrap: wrap; gap: 10px; margin: 0; }
+.btn.pulse { animation: btn-pulse 1.6s ease-in-out infinite; }
+@keyframes btn-pulse { 50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 28%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .btn.pulse { animation: none; } }
+
+/* ИИ-помощник: время ожидания ответа и кнопка «Остановить» */
+.ai-wait { color: var(--muted); font-size: .86rem; font-variant-numeric: tabular-nums; }
+#ai-stop[hidden], #ai-send[hidden] { display: none; }

@@ -220,6 +220,25 @@ function ngx_upstreams(): array
     return $out;
 }
 
+/** Свойство службы systemd. Старый systemd (до 230) не знает ключа --value: тогда берём значение из строки «Имя=значение». */
+function unit_prop(string $unit, string $prop): string
+{
+    $rc = run(['systemctl', 'show', '-p', $prop, '--value', $unit], $out);
+    $out = trim((string) $out);
+    if ($rc !== 0 || strpos($out, 'unrecognized option') !== false) {
+        run(['systemctl', 'show', '-p', $prop, $unit], $out);
+        $out = trim((string) $out);
+        $out = strpos($out, "$prop=") === 0 ? substr($out, strlen($prop) + 1) : '';
+    }
+    return $out;
+}
+
+/** Семейство Red Hat (CentOS, AlmaLinux, Rocky, Fedora): пакеты там ставит yum или dnf, а не apt. */
+function rpm_os(): bool
+{
+    return is_file('/etc/redhat-release') || (bool) preg_match('/^ID(_LIKE)?=.*(rhel|fedora|centos)/mi', (string) @file_get_contents('/etc/os-release'));
+}
+
 function first_deep(array $nodes, string $name): ?string
 {
     foreach ($nodes as $node) {
@@ -709,6 +728,150 @@ function lan_ip4(): array
  * Число неудачных попыток у Let's Encrypt ограничено, поэтому зря его не дёргаем.
  * Возвращает [текст для остановки или '', подсказку на случай отказа Let's Encrypt или ''].
  */
+/**
+ * Каталоги, из которых nginx отдаёт адрес проверки Let's Encrypt (/.well-known/acme-challenge/) для этого сайта.
+ * У сайта может быть свой location для этого адреса с отдельным root: так делает FASTPANEL (подключает общий файл,
+ * который уводит проверку в свой каталог). Тогда файл, положенный в каталог сайта, наружу не отдаётся.
+ * Возвращает каталоги, внутри которых nginx ищет .well-known/acme-challenge/.
+ */
+function acme_config_roots(string $domain): array
+{
+    $all = (array) ($GLOBALS['NGX'] ?? []);
+    $expand = function (array $nodes) use (&$expand, $all): array { // подставляет содержимое include: в выводе nginx -T файлы идут порознь
+        $out = [];
+        foreach ($nodes as $n) {
+            if ($n['n'] === 'include' && $n['c'] === null && isset($n['a'][0])) {
+                $pat = $n['a'][0][0] === '/' ? $n['a'][0] : '/etc/nginx/' . $n['a'][0];
+                foreach ($all as $file => $sub) {
+                    if ($file === $pat || fnmatch($pat, (string) $file)) {
+                        foreach ($expand($sub) as $x) {
+                            $out[] = $x;
+                        }
+                    }
+                }
+                continue;
+            }
+            if ($n['c'] !== null) {
+                $n['c'] = $expand($n['c']);
+            }
+            $out[] = $n;
+        }
+        return $out;
+    };
+    $roots = [];
+    $walk = function (array $nodes) use (&$walk, &$roots, $domain, $expand): void {
+        foreach ($nodes as $n) {
+            if ($n['c'] === null) {
+                continue;
+            }
+            if ($n['n'] !== 'server') {
+                $walk($n['c']);
+                continue;
+            }
+            $body = $expand($n['c']);
+            $mine = false;
+            $vars = [];
+            foreach ($body as $d) {
+                if ($d['n'] === 'server_name' && in_array($domain, array_map('strtolower', $d['a']), true)) {
+                    $mine = true;
+                } elseif ($d['n'] === 'set' && isset($d['a'][1])) {
+                    $vars[$d['a'][0]] = $d['a'][1];
+                }
+            }
+            if (!$mine) {
+                continue;
+            }
+            foreach ($body as $d) {
+                if ($d['n'] !== 'location' || $d['c'] === null) {
+                    continue;
+                }
+                $path = (string) end($d['a']);
+                $mod = count($d['a']) > 1 ? $d['a'][0] : '';
+                if (in_array($mod, ['~', '~*'], true) || $path === '' || $path === '/' || strpos('/.well-known/acme-challenge/', rtrim($path, '/') . '/') !== 0) {
+                    continue; // нужен location, под который попадает адрес проверки, кроме общего location /
+                }
+                foreach ($d['c'] as $x) {
+                    $dir = isset($x['a'][0]) ? strtr($x['a'][0], $vars) : '';
+                    if ($dir === '' || $dir[0] !== '/' || strpos($dir, '$') !== false) {
+                        continue;
+                    }
+                    if ($x['n'] === 'root') {
+                        $roots[] = rtrim($dir, '/');
+                    } elseif ($x['n'] === 'alias') {
+                        // alias подменяет начало адреса каталогом: файлы проверки лежат в «каталог + остаток адреса»
+                        $target = rtrim(rtrim($dir, '/') . '/' . substr('/.well-known/acme-challenge/', strlen(rtrim($path, '/') . '/')), '/');
+                        $tail = '/.well-known/acme-challenge';
+                        if (substr($target, -strlen($tail)) === $tail) {
+                            $roots[] = substr($target, 0, -strlen($tail)) ?: '/';
+                        } elseif (is_dir($target)) {
+                            // Каталог назван иначе. acme.sh умеет писать только в «каталог/.well-known/acme-challenge»,
+                            // поэтому делаем служебный каталог со ссылкой на настоящий.
+                            $link = dirname(META_DIR) . '/acme-links/' . md5($target);
+                            if (!is_dir("$link/.well-known")) {
+                                @mkdir("$link/.well-known", 0755, true);
+                            }
+                            if (!is_link("$link$tail") && !file_exists("$link$tail")) {
+                                @symlink($target, "$link$tail");
+                            }
+                            if (is_link("$link$tail") && readlink("$link$tail") === $target) {
+                                $roots[] = $link;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    foreach ($all as $nodes) {
+        $walk($nodes);
+    }
+    return array_values(array_unique(array_filter($roots)));
+}
+
+/**
+ * Каталог, в который класть проверочный файл Let's Encrypt. Обычно это каталог сайта. Если в настройках сайта адрес
+ * проверки обслуживается из другого места, панель проверяет делом: кладёт файл в каждый каталог по очереди и запрашивает
+ * его у своего же nginx. Подходит тот каталог, из которого файл действительно отдался.
+ */
+function ssl_acme_root(array $s, array $names): string
+{
+    $root = rtrim((string) $s['root'], '/') ?: (string) $s['root'];
+    $cands = array_values(array_unique(array_merge(acme_config_roots((string) $s['domain']), [$root])));
+    if (count($cands) < 2) {
+        return (string) $s['root'];
+    }
+    $ip = '127.0.0.1';
+    foreach ((array) ($s['listens'] ?? []) as $l) { // nginx может слушать только один адрес сервера: спрашиваем именно его
+        if (preg_match('/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/', (string) $l[0], $m) && $m[1] !== '0.0.0.0') {
+            $ip = $m[1];
+            break;
+        }
+    }
+    $nm = (string) $names[0];
+    foreach ($cands as $dir) {
+        $sub = "$dir/.well-known/acme-challenge";
+        if (!is_dir($dir) || (!is_dir($sub) && !@mkdir($sub, 0755, true))) {
+            continue;
+        }
+        $tag = 'dewiar-' . bin2hex(random_bytes(12));
+        if (@file_put_contents("$sub/$tag", $tag) === false) {
+            continue;
+        }
+        @chmod("$sub/$tag", 0644);
+        run(['curl', '-s', '-L', '-k', '--max-redirs', '3', '--max-time', '6', '--noproxy', '*', '--connect-to', "$nm:80:$ip:80", '--connect-to', "$nm:443:$ip:443",
+            '-o', '-', "http://$nm/.well-known/acme-challenge/$tag"], $out);
+        @unlink("$sub/$tag");
+        if (strpos((string) $out, $tag) !== false) {
+            if ($dir !== $root) {
+                $real = is_link("$sub") ? (string) readlink("$sub") : $dir;
+                echo "У этого сайта адрес проверки Let's Encrypt обслуживается не из каталога сайта, а из $real: так бывает у сайтов, созданных в FASTPANEL. Проверочный файл панель кладёт туда.\n";
+            }
+            return $dir;
+        }
+    }
+    return (string) $s['root'];
+}
+
 function ssl_reach_check(string $root, array $names): array
 {
     $dir = $root . '/.well-known/acme-challenge';
@@ -837,14 +1000,15 @@ function ssl_issue(string $domain, bool $force): void
     if ($meta && conf_add_ipv6((string) $meta['conf'])) { // сайт создан до поддержки IPv6: иначе проверка по IPv6 не найдёт его
         echo "В настройки сайта добавлен приём подключений по IPv6.\n";
     }
-    [$stop, $reachHint] = ssl_reach_check($s['root'], $names);
+    $webroot = ssl_acme_root($s, $names);
+    [$stop, $reachHint] = ssl_reach_check($webroot, $names);
     $again = dirname(META_DIR) . '/ssl-again-' . md5($domain); // повторное нажатие в течение 10 минут — выпуск без этой проверки
     if ($stop !== '' && time() - (int) @filemtime($again) > 600) {
         @touch($again);
         fail($stop . "\n\nЕсли вы уверены, что домен настроен верно (например, у сервера несколько адресов), нажмите «Выпустить» ещё раз в течение 10 минут: панель обратится в Let's Encrypt без этой проверки.");
     }
     @unlink($again);
-    $cmd = [ACME, '--home', ACME_HOME, '--issue', '--server', 'letsencrypt', '-w', $s['root']];
+    $cmd = [ACME, '--home', ACME_HOME, '--issue', '--server', 'letsencrypt', '-w', $webroot];
     foreach ($names as $nm) {
         $cmd[] = '-d';
         $cmd[] = $nm;
@@ -981,6 +1145,24 @@ function txt_values(string $name): array
         }
     }
     return array_unique($vals);
+}
+
+/** Видны ли в DNS TXT-записи, выданные на шаге 1. Ничего не меняет: для плашки «ждёт вашего шага». */
+function ssl_dns_check(string $domain): array
+{
+    $s = ssl_site($domain);
+    $st = @json_decode((string) @file_get_contents(dns_state_file($s)), true);
+    if (!is_array($st)) {
+        return ['pending' => false, 'records' => [], 'seen' => 0, 'total' => 0];
+    }
+    $recs = [];
+    $seen = 0;
+    foreach ($st['records'] as $r) {
+        $ok = in_array($r['value'], txt_values($r['name']), true);
+        $seen += $ok ? 1 : 0;
+        $recs[] = ['name' => $r['name'], 'value' => $r['value'], 'seen' => $ok];
+    }
+    return ['pending' => true, 'records' => $recs, 'seen' => $seen, 'total' => count($recs)];
 }
 
 function ssl_dns_finish(string $domain): void
@@ -1126,7 +1308,7 @@ function php_versions(): array
         if (!preg_match('/^(fp2-)?php(\d)\.?(\d)-fpm\.service$/', $unit, $m)) {
             continue;
         }
-        run(['systemctl', 'show', '-p', 'ExecStart', '--value', $unit], $es);
+        $es = unit_prop((string) $unit, 'ExecStart');
         if (!preg_match('/path=(\S+)/', (string) $es, $mb) || !is_executable($mb[1])) {
             continue;
         }
@@ -4475,7 +4657,7 @@ function sec_audit(): array
     }
     $cfg = is_file(PANEL_CFG) ? (require PANEL_CFG) : [];
     return ['ssh' => sshd_conf(), 'ssh_fail' => ssh_failures(), 'fw' => fw_status(), 'plan' => fw_plan(), 'f2b' => f2b_status(), 'cs' => crowdsec_status(), 'ports' => listening_ports(),
-        'apt' => which(['apt-get']) !== null,
+        'apt' => which(['apt-get']) !== null && !rpm_os(),
         'autoupd' => which(['unattended-upgrade', 'unattended-upgrades']) !== null && (bool) preg_match('/Unattended-Upgrade\s+"1"/', $auto),
         'sec_updates' => (int) $secUpd, 'reboot' => is_file('/var/run/reboot-required'), 'uid0' => $uid0, 'nopass' => $nopass,
         'panel_https' => trim((string) @file_get_contents(PANEL_DOMAIN)) !== '', 'panel_2fa' => !empty($cfg['totp'])];
@@ -4733,6 +4915,9 @@ switch ($cmd) {
             fail('Команда dewiar-panel не найдена. Обновите панель вручную по инструкции.');
         }
         $rc = run(['systemd-run', '--no-block', '--collect', '--unit', 'dewiar-panel-update-' . time(), '/usr/local/sbin/dewiar-panel', 'update'], $o);
+        if ($rc !== 0) { // старый systemd (CentOS 7, Debian 9) не знает --collect: из-за этого кнопка обновления там не работала
+            $rc = run(['systemd-run', '--no-block', '--unit', 'dewiar-panel-update-' . time() . 'b', '/usr/local/sbin/dewiar-panel', 'update'], $o);
+        }
         echo $rc === 0 ? "Обновление запущено. Панель перезапустится сама, обновите страницу через минуту.\n" : "Не удалось запустить обновление:\n$o\n";
         exit($rc === 0 ? 0 : 1);
     case 'analytics':
@@ -4805,6 +4990,9 @@ switch ($cmd) {
         break;
     case 'panel-https-off':
         panel_https_off();
+        break;
+    case 'ssl-dns-check':
+        echo json_encode(ssl_dns_check((string) ($argv[2] ?? '')), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         break;
     case 'panel-domain-check':
         echo json_encode(panel_domain_check((string) ($argv[2] ?? '')), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);

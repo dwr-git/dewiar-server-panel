@@ -964,7 +964,7 @@ function diag_bundle(array $opt): array
         run(['systemctl', 'is-active', $u], $st);
         $units[$u] = trim((string) $st);
     }
-    run(['systemctl', 'show', '-p', 'NRestarts', '--value', 'dewiar-panel.service'], $restarts);
+    $restarts = unit_prop('dewiar-panel.service', 'NRestarts');
     run(['df', '-hP', '-x', 'tmpfs', '-x', 'devtmpfs', '-x', 'squashfs', '-x', 'overlay'], $df);
     $d = ['generated' => date('c'), 'panel' => trim((string) @file_get_contents('/opt/dewiar-panel/VERSION')), 'os' => $os, 'kernel' => php_uname('r'), 'sudo' => trim(explode("\n", (string) @shell_exec('sudo -V 2>/dev/null'))[0]), 'php_panel' => PHP_VERSION,
         'php_ext' => array_values(array_intersect(['mbstring', 'openssl', 'curl', 'zlib', 'posix', 'iconv', 'json'], array_map('strtolower', get_loaded_extensions()))),

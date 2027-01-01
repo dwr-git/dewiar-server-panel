@@ -602,6 +602,7 @@ function ai_chat(): void
     $in = stdin_json();
     $c = ai_cfg();
     $c['_session'] = preg_match('~^[A-Za-z0-9_\-]{1,64}$~', (string) ($in['session'] ?? '')) ? (string) $in['session'] : ''; // номер диалога в панели
+    ai_mark_running($c['_session'], 'chat');
     $c['_panel'] = is_string($in['panel'] ?? null) ? $in['panel'] : ''; // карта возможностей панели: что доступно этому пользователю
     $json = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
     if ($c['provider'] === '' || $c['model'] === '') {
@@ -1241,6 +1242,92 @@ function ai_admin_pass(string $login, string $pass): string
     return '';
 }
 
+const AI_RUN_DIR = '/run/dewiar-ai';
+
+/** Отмечает, что этот процесс работает на диалог: по этой отметке кнопка «Остановить» находит, что прервать. */
+function ai_mark_running(string $session, string $kind): void
+{
+    if (!preg_match('~^[A-Za-z0-9_\-]{1,64}$~', $session)) {
+        return;
+    }
+    if (!is_dir(AI_RUN_DIR)) {
+        @mkdir(AI_RUN_DIR, 0700, true);
+    }
+    $f = AI_RUN_DIR . "/$session.$kind.pid";
+    @file_put_contents($f, (string) getmypid());
+    register_shutdown_function(function () use ($f): void {
+        if ((int) @file_get_contents($f) === getmypid()) {
+            @unlink($f);
+        }
+    });
+}
+
+/** Все потомки процесса: дети, дети детей и так далее. */
+function ai_descendants(int $pid): array
+{
+    $kids = [];
+    foreach (glob('/proc/[0-9]*/stat') ?: [] as $f) {
+        $st = (string) @file_get_contents($f);
+        $p = strrpos($st, ')'); // имя процесса в скобках может содержать пробелы
+        $rest = $p === false ? [] : explode(' ', trim(substr($st, $p + 1)));
+        if (isset($rest[1])) {
+            $kids[(int) $rest[1]][] = (int) basename(dirname($f));
+        }
+    }
+    $out = [];
+    $todo = [$pid];
+    while ($todo) {
+        foreach ($kids[array_pop($todo)] ?? [] as $k) {
+            $out[] = $k;
+            $todo[] = $k;
+        }
+    }
+    return $out;
+}
+
+/**
+ * Кнопка «Остановить»: прерывает запрос к модели и выполняющуюся команду этого диалога.
+ * Трогает только процессы, которые помощник сам запустил для этого диалога.
+ */
+function ai_stop(string $session): void
+{
+    if (!preg_match('~^[A-Za-z0-9_\-]{1,64}$~', $session)) {
+        fail('Некорректный номер диалога.');
+    }
+    if (!is_dir(AI_RUN_DIR)) {
+        @mkdir(AI_RUN_DIR, 0700, true);
+    }
+    @file_put_contents(AI_RUN_DIR . "/$session.stop", (string) microtime(true));
+    $done = ['chat' => false, 'exec' => false];
+    $left = [];
+    foreach (['exec', 'chat'] as $kind) {
+        $f = AI_RUN_DIR . "/$session.$kind.pid";
+        $pid = (int) @file_get_contents($f);
+        if ($pid < 2 || strpos(str_replace("\0", ' ', (string) @file_get_contents("/proc/$pid/cmdline")), "ai-$kind") === false) {
+            continue; // процесса уже нет, или его номер достался другой программе
+        }
+        $kids = ai_descendants($pid);
+        foreach ($kids as $k) {
+            @posix_kill($k, 15);
+        }
+        if ($kind === 'chat') { // запрос к модели: ответ уже не нужен. Команду прерываем через её процессы, чтобы помощник вернул то, что она успела вывести
+            @posix_kill($pid, 15);
+            @unlink($f);
+        }
+        $left = array_merge($left, $kids);
+        $done[$kind] = true;
+    }
+    if ($left) {
+        usleep(1500000);
+        foreach ($left as $k) {
+            if (is_dir("/proc/$k")) {
+                @posix_kill($k, 9);
+            }
+        }
+    }
+    echo json_encode($done);
+}
+
 function ai_exec(): void
 {
     $in = stdin_json();
@@ -1269,6 +1356,8 @@ function ai_exec(): void
     @file_put_contents(AI_LOG, date('c') . "\t" . ($level === 'read' ? 'auto' : $via) . "\t" . mb_substr((string) ($in['user'] ?? '-'), 0, 40) . "\t" . str_replace(["\n", "\r"], ' ', $cmd) . "\n", FILE_APPEND | LOCK_EX);
     @chmod(AI_LOG, 0600);
     $start = microtime(true);
+    $session = (string) ($in['session'] ?? '');
+    ai_mark_running($session, 'exec');
     $p = proc_open(['timeout', '-k', '5', '90', 'bash', '-c', $cmd], [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, '/root',
         ['PATH' => (string) getenv('PATH'), 'HOME' => '/root', 'LANG' => 'C.UTF-8', 'TERM' => 'dumb', 'PAGER' => 'cat', 'SYSTEMD_PAGER' => '', 'DEBIAN_FRONTEND' => 'noninteractive', 'GIT_TERMINAL_PROMPT' => '0']);
     if (!is_resource($p)) {
@@ -1282,10 +1371,13 @@ function ai_exec(): void
     if (mb_strlen($out) > 9000) { // начало и конец обычно важнее середины
         $out = mb_substr($out, 0, 5000) . "\n\n[… пропущено " . (mb_strlen($out) - 8500) . " символов …]\n\n" . mb_substr($out, -3500);
     }
-    if ($rc === 124 || $rc === 137) {
+    $stopped = preg_match('~^[A-Za-z0-9_\-]{1,64}$~', $session) && (float) @file_get_contents(AI_RUN_DIR . "/$session.stop") >= $start;
+    if ($stopped) {
+        $out .= ($out !== '' ? "\n" : '') . '[команда прервана кнопкой «Остановить»: она могла успеть выполниться частично]';
+    } elseif ($rc === 124 || $rc === 137) {
         $out .= ($out !== '' ? "\n" : '') . '[команда остановлена: не завершилась за 90 секунд]';
     }
-    echo json_encode(['state' => 'ran', 'rc' => $rc, 'output' => $out === '' ? '(пустой вывод)' : $out, 'level' => $level, 'sec' => round(microtime(true) - $start, 1)], $json);
+    echo json_encode(['state' => 'ran', 'rc' => $rc, 'output' => $out === '' ? '(пустой вывод)' : $out, 'level' => $level, 'sec' => round(microtime(true) - $start, 1), 'stopped' => $stopped], $json);
 }
 
 /* ---------- Связь с центром (лицензия, обращения): напрямую, а при неудаче через прокси ---------- */
@@ -1408,6 +1500,9 @@ function ai_dispatch(string $cmd): bool
             return true;
         case 'ai-exec':
             ai_exec();
+            return true;
+        case 'ai-stop':
+            ai_stop((string) ($GLOBALS['argv'][2] ?? ''));
             return true;
     }
     return false;

@@ -82,6 +82,39 @@ function page_domains(): void
 
 /* ---------- SSL-сертификаты ---------- */
 
+/**
+ * Плашка вверху страницы сертификатов: выпуск через DNS начат, записи выданы, панель ждёт, пока их добавят у регистратора.
+ * Раньше этот шаг был виден только внутри карточки сайта ниже по странице, и его легко было не найти.
+ */
+function ssl_wait_block(array $list): string
+{
+    $seen = [];
+    $h = '';
+    foreach ($list as $site) {
+        if (empty($site['dns_pending'])) {
+            continue;
+        }
+        $key = md5(json_encode($site['dns_pending']));
+        if (isset($seen[$key])) {
+            continue; // общий сертификат: одно задание на несколько сайтов
+        }
+        $seen[$key] = true;
+        $d = (string) $site['domain'];
+        $label = !empty($site['group']) ? cert_label($site) : $d;
+        $h .= '<div class="ssl-wait-item" data-url="?p=ssl&amp;op=dns_check&amp;d=' . e(rawurlencode($d)) . '"><p><b>' . e($label) . '</b>: записи выданы, осталось добавить их у регистратора домена и нажать «Выпустить».</p><div class="dns">';
+        foreach ($site['dns_pending'] as $r) {
+            $h .= '<div class="rec"><span>Тип</span><code>TXT</code><span>Имя</span><code>' . e((string) $r['name']) . '</code><span>Значение</span><code>' . e((string) $r['value']) . '</code></div>';
+        }
+        $h .= '<p class="muted">Если регистратор сам дописывает домен, в поле «Имя» вводите только часть до домена, например <code>_acme-challenge</code>. Две записи с одним именем нужны обе. Нажмите на значение, чтобы выделить его целиком.</p></div>'
+            . '<p class="pd-state" data-state="wait">Проверяю, видны ли записи в DNS…</p><p class="ssl-wait-acts">'
+            . action_btn('primary', 'ssl_dns_finish', $d, 'Записи добавлены — выпустить', 'Выпустить сертификат', 'Панель проверит, что TXT-записи видны в DNS, запросит сертификат и установит его.', '?p=ssl')
+            . action_btn('', 'ssl_dns_start', $d, 'Получить новые записи', 'Получить новые TXT-записи', 'Прежние значения перестанут действовать. Используйте, если задание устарело или записи были введены с ошибкой.', '?p=ssl#ssl-wait')
+            . '</p></div>';
+    }
+    return $h === '' ? '' : '<section class="panel ssl-wait" id="ssl-wait"><h2>Ждёт вашего шага <span class="badge warn">' . count($seen) . '</span></h2>' . $h
+        . '</section><script src="' . e(asset('ssl-wait.js')) . '" defer></script>';
+}
+
 function page_ssl(): void
 {
     $sites = helper_json(['sites']);
@@ -97,6 +130,13 @@ function page_ssl(): void
         $db = cert_state($b)[2];
         return ($da ?? 99999) <=> ($db ?? 99999) ?: strcmp($a['domain'], $b['domain']);
     });
+    if (($_GET['op'] ?? '') === 'dns_check') { // видны ли выданные TXT-записи: ничего не меняет
+        ob_end_clean();
+        header('Content-Type: application/json; charset=utf-8');
+        echo can('manager') ? helper(['ssl-dns-check', strtolower(trim((string) ($_GET['d'] ?? '')))])[1] : '{}';
+        return;
+    }
+    echo ssl_wait_block($list);
     echo '<div class="toolbar"><input id="q" type="search" placeholder="Поиск по домену" aria-label="Поиск по домену"><span class="grow"></span></div>';
     $groups = cert_groups($list);
     if ($groups) {
@@ -119,7 +159,7 @@ function page_ssl(): void
                         . action_btn('', 'ssl_dns_start', $d, 'Получить новые записи', 'Получить новые TXT-записи', 'Прежние значения перестанут действовать. Используйте, если задание устарело или записи были введены с ошибкой.') . '</p>';
                 } else {
                     echo '<p>' . action_btn(in_array($st[0], ['warn', 'bad'], true) ? 'primary' : '', 'ssl_dns_start', $d, 'Продлить: получить TXT-записи', 'Продление общего сертификата, шаг 1',
-                        'Let\'s Encrypt выдаст TXT-записи. Их нужно добавить у регистратора домена, затем подтвердить здесь. Сертификат обновится сразу на всех сайтах группы.')
+                        'Let\'s Encrypt выдаст TXT-записи. Их нужно добавить у регистратора домена, затем подтвердить здесь. Сертификат обновится сразу на всех сайтах группы.', '?p=ssl#ssl-wait')
                         . ' <a href="?p=help#shared">Как это работает и можно ли без ручных записей</a></p>';
                 }
             } else {
@@ -181,7 +221,7 @@ function page_ssl(): void
                     'Прежние значения перестанут действовать. Используйте, если задание устарело или записи были введены с ошибкой.');
             } elseif ($site['cert']) {
                 echo action_btn('primary', 'ssl_dns_start', $d, 'Wildcard SSL: получить TXT-записи', 'Wildcard-сертификат, шаг 1',
-                    'Let\'s Encrypt выдаст TXT-записи для ' . $d . '. Их нужно добавить у регистратора домена, затем подтвердить в панели.');
+                    'Let\'s Encrypt выдаст TXT-записи для ' . $d . '. Их нужно добавить у регистратора домена, затем подтвердить в панели.', '?p=ssl#ssl-wait');
             }
         } elseif ($site['cert'] || !empty($site['managed'])) {
             echo action_btn('primary', 'ssl_issue', $d, $site['cert'] ? 'Выпустить / продлить SSL' : 'Включить SSL', 'Сертификат для ' . $d,

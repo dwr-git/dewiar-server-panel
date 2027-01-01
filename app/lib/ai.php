@@ -323,7 +323,7 @@ function ai_json(array $d): void
 function ai_run(array &$chat, string $cmd, bool $confirmed, bool $remembered = false, string $auto = ''): array
 {
     @set_time_limit(150);
-    [$rc, $out] = helper(['ai-exec'], (string) json_encode(['cmd' => $cmd, 'confirmed' => $confirmed, 'user' => (string) $_SESSION['user'], 'via' => $auto !== '' ? "mode:$auto" : ($remembered ? 'remembered' : '')]));
+    [$rc, $out] = helper(['ai-exec'], (string) json_encode(['cmd' => $cmd, 'confirmed' => $confirmed, 'user' => (string) $_SESSION['user'], 'session' => (string) $chat['id'], 'via' => $auto !== '' ? "mode:$auto" : ($remembered ? 'remembered' : '')]));
     $r = json_decode($out, true);
     if (!is_array($r)) {
         return ['state' => 'error', 'error' => 'Помощник не смог выполнить команду: ' . mb_substr($out, 0, 300)];
@@ -353,6 +353,27 @@ function ai_run(array &$chat, string $cmd, bool $confirmed, bool $remembered = f
     audit('ai: команда' . ($auto !== '' ? " (без вопроса: режим «{$autoName}»)" : ($remembered ? ' (разрешена ранее в диалоге)' : ($confirmed ? ' (подтверждена)' : ''))), $cmd, (int) $r['rc'] === 0);
     $chat['messages'][] = ['role' => 'tool', 'cmd' => $cmd, 'state' => 'ran', 'content' => (string) $r['output'], 'rc' => (int) $r['rc'], 'confirmed' => $confirmed] + ($remembered ? ['remembered' => true] : []) + ($auto !== '' ? ['auto' => $autoName] : []);
     return ['state' => 'ran', 'cmd' => $cmd, 'rc' => (int) $r['rc'], 'output' => (string) $r['output'], 'confirmed' => $confirmed, 'remembered' => $remembered, 'auto' => $autoName, 'more' => true];
+}
+
+/** Когда в этом диалоге последний раз нажали «Остановить» (0, если не нажимали). */
+function ai_stop_time(string $id): float
+{
+    return (float) @file_get_contents(ai_dir() . "/stop-$id");
+}
+
+/** Один шаг диалога за раз: пока шаг идёт, файл занят. Возвращает открытый файл или null, если шаг уже идёт. */
+function ai_step_lock(string $id, float $wait = 0)
+{
+    $h = @fopen(ai_dir() . "/lock-$id", 'c');
+    $until = microtime(true) + $wait;
+    while ($h && !flock($h, LOCK_EX | LOCK_NB)) {
+        if (microtime(true) >= $until) {
+            fclose($h);
+            return null;
+        }
+        usleep(150000);
+    }
+    return $h ?: null;
 }
 
 /** Запросы страницы диалога. */
@@ -410,6 +431,30 @@ function ai_api(string $do): void
         ai_json(['chat' => $chat['id'], 'more' => true]);
         return;
     }
+    if ($do === 'stop') { // кнопка «Остановить»: прервать запрос к модели и команду, ничего больше не запускать
+        file_put_contents(ai_dir() . "/stop-{$chat['id']}", (string) microtime(true));
+        $r = json_decode(helper(['ai-stop', (string) $chat['id']])[1], true) ?: [];
+        $lock = ai_step_lock((string) $chat['id'], 10); // ждём, пока прерванный шаг допишет диалог
+        $chat = ai_chat_load((string) $chat['id']) ?? $chat;
+        if ($chat['pending']) {
+            $chat['messages'][] = ['role' => 'tool', 'cmd' => $chat['pending']['cmd'], 'state' => 'denied', 'content' => '', 'rc' => 0];
+            $chat['pending'] = null;
+        }
+        if ($chat['messages']) {
+            $chat['messages'][] = ['role' => 'note', 'content' => 'Остановлено вами.' . (!empty($r['exec']) ? ' Выполнявшаяся команда прервана.' : '')];
+            ai_chat_save($chat);
+        }
+        session_start();
+        audit('ai: остановка', !empty($r['exec']) ? 'прервана команда' : (!empty($r['chat']) ? 'прерван запрос к модели' : ''), true);
+        session_write_close();
+        ai_json(['chat' => $chat['id'], 'stopped' => true, 'exec' => !empty($r['exec']), 'busy' => $lock === null]);
+        return;
+    }
+    if (in_array($do, ['step', 'decide'], true) && !($stepLock = ai_step_lock((string) $chat['id']))) {
+        ai_json(['chat' => $chat['id'], 'error' => 'Помощник ещё выполняет предыдущий шаг. Подождите немного или нажмите «Остановить».']);
+        return;
+    }
+    $t0 = microtime(true);
     if ($do === 'step') {
         if ($chat['pending']) {
             ai_json(['chat' => $chat['id']] + ['state' => 'confirm'] + $chat['pending']);
@@ -418,8 +463,9 @@ function ai_api(string $do): void
         @set_time_limit(240);
         [$rc, $out] = helper(['ai-chat'], (string) json_encode(['messages' => ai_for_model($chat), 'session' => (string) $chat['id'], 'panel' => ai_panel_map()], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
         $r = json_decode($out, true);
+        $halt = ai_stop_time((string) $chat['id']) >= $t0; // пока ждали модель, человек нажал «Остановить»
         if (!is_array($r) || empty($r['ok'])) {
-            ai_json(['chat' => $chat['id'], 'error' => is_array($r) ? (string) $r['error'] : 'Помощник не ответил: ' . mb_substr($out, 0, 300)]);
+            ai_json($halt ? ['chat' => $chat['id'], 'state' => 'stopped'] : ['chat' => $chat['id'], 'error' => is_array($r) ? (string) $r['error'] : 'Помощник не ответил: ' . mb_substr($out, 0, 300)]);
             return;
         }
         $text = (string) $r['text'];
@@ -430,8 +476,14 @@ function ai_api(string $do): void
         }
         $chat['messages'][] = ['role' => 'assistant', 'content' => $text];
         $res = ['chat' => $chat['id'], 'text' => $shown, 'state' => 'done'] + (!empty($r['notice']) ? ['notice' => (string) $r['notice']] : []);
-        if ($cmd !== '') {
+        if ($cmd !== '' && $halt) { // ответ модели пришёл после остановки: её команду не выполняем
+            $chat['messages'][] = ['role' => 'tool', 'cmd' => $cmd, 'state' => 'denied', 'content' => '', 'rc' => 0];
+            $res = ['state' => 'stopped'] + $res;
+        } elseif ($cmd !== '') {
             $res = ai_run($chat, $cmd, false) + $res;
+        }
+        if (ai_stop_time((string) $chat['id']) >= $t0) {
+            $res['more'] = false;
         }
         ai_chat_save($chat);
         ai_json($res);
@@ -452,6 +504,9 @@ function ai_api(string $do): void
             $res = ['state' => 'denied', 'cmd' => $cmd, 'more' => true];
         } else {
             $res = ai_run($chat, $cmd, true);
+        }
+        if (ai_stop_time((string) $chat['id']) >= $t0) {
+            $res['more'] = false;
         }
         ai_chat_save($chat);
         ai_json(['chat' => $chat['id']] + $res);
@@ -643,7 +698,8 @@ function page_ai(): void
             . '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.500l-8.200 8.200a5.200 5.200 0 0 1-7.400-7.400l8.700-8.700a3.500 3.500 0 0 1 5 5l-8.700 8.600a1.800 1.800 0 0 1-2.500-2.500l7.900-7.900"/></svg></button>'
             . '<input type="file" id="ai-file" multiple hidden accept="image/*,.pdf,.docx,.txt,.log,.md,.csv,.json,.conf,.cnf,.ini,.yml,.yaml,.xml,.sql,.php,.js,.css,.html,.sh,.py,.env.example">'
             . '<textarea id="ai-text" rows="1" placeholder="Спросите или поручите. Можно вставить снимок экрана или прикрепить файл" aria-label="Сообщение помощнику"></textarea>'
-            . '<button class="btn primary" type="submit" id="ai-send">Отправить</button></div></form></section>';
+            . '<button class="btn primary" type="submit" id="ai-send">Отправить</button>'
+            . '<button class="btn danger" type="button" id="ai-stop" hidden title="Прервать запрос к модели и выполняющуюся команду. Клавиша Esc">Остановить</button></div></form></section>';
         echo '<script type="application/json" id="ai-data">' . json_encode($data, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_INVALID_UTF8_SUBSTITUTE) . '</script><script src="' . asset('ai.js') . '"></script>';
         layout('ИИ-помощник', 'ai', (string) ob_get_clean());
         return;

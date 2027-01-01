@@ -346,7 +346,7 @@ function php_harden(string $unit): void
 /** Чего не хватает серверу, чтобы держать сайты на PHP с базой данных. */
 function stack_state(): array
 {
-    return ['php' => (bool) php_versions(), 'db' => which(['mariadb', 'mysql']) !== null, 'apt' => which(['apt-get']) !== null];
+    return ['php' => (bool) php_versions(), 'db' => which(['mariadb', 'mysql']) !== null, 'apt' => which(['apt-get']) !== null && !rpm_os()];
 }
 
 /** Ставит PHP-FPM с частыми модулями или MariaDB из хранилища системы. */
@@ -389,10 +389,12 @@ function stack_install(string $what): void
  */
 function components(): array
 {
-    $apt = which(['apt-get']) !== null;
+    $rpm = rpm_os(); // на CentOS и родственных встречается команда apt-get, которая ничего не ставит
+    $apt = which(['apt-get']) !== null && !$rpm;
+    $simple = $rpm && which(['dnf', 'yum']) !== null ? ['acme', 'zip', 'dig', 'traceroute', 'git', 'pdf'] : []; // их панель ставит и через yum/dnf
     $c = [];
-    $add = function (string $id, string $title, string $why, bool $on, array $how = []) use (&$c, $apt): void {
-        $c[] = ['id' => $id, 'title' => $title, 'why' => $why, 'on' => $on, 'install' => !$on && $apt && !isset($how['link']) && !isset($how['action']),
+    $add = function (string $id, string $title, string $why, bool $on, array $how = []) use (&$c, $apt, $simple): void {
+        $c[] = ['id' => $id, 'title' => $title, 'why' => $why, 'on' => $on, 'install' => !$on && ($apt || in_array($id, $simple, true)) && !isset($how['link']) && !isset($how['action']),
             'link' => $how['link'] ?? '', 'action' => $how['action'] ?? '', 'size' => $how['size'] ?? ''];
     };
     $add('acme', 'acme.sh', 'Выпуск и продление сертификатов Let\'s Encrypt', is_file(ACME), ['size' => 'до 1 МБ']);
@@ -416,7 +418,7 @@ function components(): array
     $mail = which(['exim4', 'exim']) !== null || which(['postqueue']) !== null;
     $c[] = ['id' => 'mail', 'title' => 'Почтовый сервер', 'why' => 'Раздел «Почта»: очередь писем и ящики. Панель показывает уже работающий Exim или Postfix, сама почтовый сервер не ставит: ему нужна настройка домена и подписи писем',
         'on' => $mail, 'install' => false, 'link' => '', 'action' => '', 'size' => ''];
-    return ['apt' => $apt, 'items' => $c];
+    return ['apt' => $apt, 'rpm' => $rpm, 'items' => $c];
 }
 
 /** Ставит acme.sh так же, как это делает установщик панели. */
@@ -551,6 +553,28 @@ function node_install(): void
 
 function component_install(string $id): void
 {
+    if (rpm_os()) {
+        // На CentOS и родственных системах встречается команда apt-get, которая ничего не умеет: раньше панель пыталась
+        // ставить через неё и показывала непонятную ошибку. Простые программы ставим через yum/dnf, остальное объясняем.
+        $os = preg_match('/^PRETTY_NAME="?([^"\n]+)/m', (string) @file_get_contents('/etc/os-release'), $m) ? $m[1] : 'система семейства Red Hat';
+        $rpm = ['zip' => ['zip', 'unzip'], 'dig' => ['bind-utils'], 'traceroute' => ['traceroute'], 'git' => ['git'], 'pdf' => ['poppler-utils']][$id] ?? null;
+        $tool = which(['dnf']) ?: which(['yum']);
+        if ($id === 'acme') {
+            acme_install();
+            return;
+        }
+        if ($rpm === null || !$tool) {
+            fail("На этом сервере $os. Этот компонент панель умеет ставить кнопкой только на Debian и Ubuntu.\n"
+                . "Остальные разделы панели здесь работают: сайты, сертификаты, файлы, журналы, резервные копии.");
+        }
+        echo 'Устанавливаю через ' . basename((string) $tool) . ': ' . implode(', ', $rpm) . "…\n";
+        if (run(array_merge([(string) $tool, 'install', '-y'], $rpm), $out) !== 0) {
+            fail("Не удалось установить " . implode(', ', $rpm) . ":\n" . mb_substr(trim((string) $out), -1500)
+                . (strpos($os, 'CentOS Linux 7') !== false ? "\n\nCentOS 7 снят с поддержки в 2024 году, его хранилища пакетов закрыты: поэтому установка может не проходить. Это решается только на стороне системы." : ''));
+        }
+        echo "Готово.\n";
+        return;
+    }
     switch ($id) {
         case 'node':
             node_install();

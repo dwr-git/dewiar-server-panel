@@ -133,25 +133,62 @@
     });
   }
 
+  var stopBtn = document.getElementById('ai-stop'), stopping = false, ctl = null, waitTimer = null, waitFrom = 0;
+  function tick() {
+    if (!thinking) return;
+    var s = Math.round((Date.now() - waitFrom) / 1000), el = thinking.querySelector('.ai-wait');
+    if (s < 4 || !el) return;
+    el.textContent = Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2) + (s >= 40 ? ' · модель отвечает долго. Можно подождать или нажать «Остановить»' : '');
+  }
   function setBusy(on) {
     busy = on;
     sendBtn.disabled = on;
+    sendBtn.hidden = on;
+    if (stopBtn) { stopBtn.hidden = !on; stopBtn.disabled = stopping; }
     if (on && !thinking) {
-      thinking = add('bot thinking', '<span class="ai-orb sm"><span></span></span><span class="ai-dots"><i></i><i></i><i></i></span>');
+      thinking = add('bot thinking', '<span class="ai-orb sm"><span></span></span><span class="ai-dots"><i></i><i></i><i></i></span><span class="ai-wait"></span>');
+      waitFrom = Date.now();
+      clearInterval(waitTimer);
+      waitTimer = setInterval(tick, 1000);
     } else if (!on && thinking) {
       thinking.remove();
       thinking = null;
+      clearInterval(waitTimer);
     }
   }
+
+  /* Остановка: обрываем ожидание в браузере и просим панель прервать запрос к модели и выполняющуюся команду. */
+  function stop() {
+    if (!busy || stopping) return;
+    stopping = true;
+    if (stopBtn) stopBtn.disabled = true;
+    if (ctl) ctl.abort();
+    fetch('?p=ai&do=stop', { method: 'POST', headers: { 'X-CSRF': csrf, 'Content-Type': 'application/json' }, body: JSON.stringify({ chat: chatId }) })
+      .then(function (r) { return r.json(); })
+      .catch(function () { return { error: 'Панель не ответила на остановку. Обновите страницу и проверьте, что помощник не продолжает работу.' }; })
+      .then(function (res) {
+        stopping = false;
+        steps = 0;
+        setBusy(false);
+        log.querySelectorAll('.ai-msg.ask').forEach(function (el) { el.remove(); });
+        if (res.error) addNote(res.error, true);
+        else addNote('Остановлено. Помощник ничего не делает, пока вы не напишете ему снова.' + (res.exec ? ' Выполнявшаяся команда прервана: она могла успеть сделать часть работы.' : ''), false);
+        input.focus();
+      });
+  }
+  if (stopBtn) stopBtn.addEventListener('click', stop);
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && busy && !document.querySelector('dialog[open]')) stop(); });
 
   function call(what, body, cb) {
     setBusy(true);
     body = body || {};
     body.chat = chatId;
-    fetch('?p=ai&do=' + what, { method: 'POST', headers: { 'X-CSRF': csrf, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    ctl = window.AbortController ? new AbortController() : null;
+    fetch('?p=ai&do=' + what, { method: 'POST', headers: { 'X-CSRF': csrf, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl ? ctl.signal : undefined })
       .then(function (r) { return r.json(); })
       .catch(function () { return { error: 'Нет ответа от панели. Проверьте соединение и повторите.' }; })
       .then(function (res) {
+        if (stopping) return; // нажата «Остановить»: этот ответ уже не нужен, итог покажет сама остановка
         setBusy(false);
         if (res.chat && res.chat !== chatId) {
           chatId = res.chat;
@@ -174,6 +211,7 @@
 
   function handle(res) {
     if (res.error) { addNote(res.error, true); return; }
+    if (res.state === 'stopped') return;
     if (res.notice) addNote(res.notice, false); // помощник перешёл на запасное подключение
     if (res.text) addBot(res.text);
     if (res.state === 'ran') addRan(res);
