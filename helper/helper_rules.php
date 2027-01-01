@@ -217,10 +217,11 @@ function rules_map_ensure(): void
  * Строка ставится после server_name в каждом блоке, который отдаёт сайт; блоки, которые только переадресуют
  * (например, с http на https), не трогаются.
  */
-function rules_include_apply(string $src, string $domain, bool $on): string
+function rules_include_apply(string $src, string $domain, bool $on, ?string $file = null, string $tag = 'dewiar-rules'): string
 {
-    $line = rules_include_line($domain);
-    $src = (string) preg_replace('~^[ \t]*include[ \t]+' . preg_quote(rules_ngx_file($domain), '~') . ';[^\n]*\n~m', '', $src);
+    $file = $file ?? rules_ngx_file($domain); // этим же путём подключаются ловушки: другой файл и другая пометка
+    $line = "include $file; # $tag";
+    $src = (string) preg_replace('~^[ \t]*include[ \t]+' . preg_quote($file, '~') . ';[^\n]*\n~m', '', $src);
     if (!$on) {
         return $src;
     }
@@ -284,7 +285,7 @@ function rules_ngx_error(string $err): string
 function history_files(string $domain, array $site): array
 {
     $out = [];
-    foreach (array_merge((array) $site['files'], [rules_ngx_file($domain), RULES_DIR . "/$domain.json"]) as $f) {
+    foreach (array_merge((array) $site['files'], [rules_ngx_file($domain), RULES_DIR . "/$domain.json", traps_ngx_file($domain)]) as $f) {
         $out[$f] = is_file($f) ? (string) file_get_contents($f) : null;
     }
     return $out;
@@ -479,6 +480,7 @@ function rules_restore(string $domain, string $id, string $user): void
         fail('Такого состояния в истории нет.');
     }
     $now = history_files($domain, $site);
+    $snap['files'] = (array) $snap['files'] + array_intersect_key($now, [traps_ngx_file($domain) => 1]); // состояния, снятые до появления ловушек, про их файл не знают: его не трогаем
     if (array_diff(array_keys((array) $snap['files']), array_keys($now)) || array_diff(array_keys($now), array_keys((array) $snap['files']))) {
         fail('С тех пор у сайта изменился состав файлов настроек (например, сайт перевели под управление панели). Вернуться к этому состоянию кнопкой нельзя.');
     }

@@ -39,6 +39,7 @@ require __DIR__ . '/helper_snapauto.php';
 require __DIR__ . '/helper_sandbox.php';
 require __DIR__ . '/helper_guard.php';
 require __DIR__ . '/helper_rules.php';
+require __DIR__ . '/helper_traps.php';
 require __DIR__ . '/helper_ai.php'; // чтобы клиент MySQL нашёл /root/.my.cnf
 
 const NGINX_BIN  = 'nginx';
@@ -1330,7 +1331,7 @@ function php_versions(): array
     return array_values($res);
 }
 
-function gen_site_conf(array $m, ?bool $rules = null): string
+function gen_site_conf(array $m, ?bool $rules = null, ?bool $traps = null): string
 {
     $names = $m['domain'] . ($m['www'] ? ' www.' . $m['domain'] : '');
     $log = "    access_log /var/log/nginx/dewiar-{$m['domain']}.access.log;\n    error_log /var/log/nginx/dewiar-{$m['domain']}.error.log;\n";
@@ -1353,6 +1354,9 @@ function gen_site_conf(array $m, ?bool $rules = null): string
         $body = "    index index.html;\n    location / { try_files \$uri \$uri/ =404; }\n";
     }
     $body .= "    location ~ /\\.(?!well-known) { deny all; }\n";
+    if ($traps ?? is_file(traps_ngx_file($m['domain']))) { // на сайте стоят ловушки: при пересоздании настроек они остаются
+        $body = '    ' . traps_include_line($m['domain']) . "\n" . $body;
+    }
     if ($rules ?? is_file(rules_ngx_file($m['domain']))) { // у сайта есть свои правила: при пересоздании настроек они остаются подключёнными
         $body = '    ' . rules_include_line($m['domain']) . "\n" . $body;
     }
@@ -1692,7 +1696,7 @@ function site_delete(string $domain): void
         }
     }
     unlink(META_DIR . "/{$m['domain']}.json");
-    foreach ([rules_ngx_file($m['domain']), RULES_DIR . "/{$m['domain']}.json"] as $rf) { // правила удалённого сайта не должны достаться новому сайту с тем же именем
+    foreach ([rules_ngx_file($m['domain']), RULES_DIR . "/{$m['domain']}.json", traps_ngx_file($m['domain'])] as $rf) { // правила удалённого сайта не должны достаться новому сайту с тем же именем
         if (is_file($rf)) {
             unlink($rf);
         }
@@ -4973,6 +4977,8 @@ switch ($cmd) {
         sitecheck_run(); // доступность сайтов проверяется всегда, даже если оповещения выключены
         own_run(); // свои проверки: адреса и порты с ожидаемым ответом
         nodes_poll(); // «Мои серверы»: состояние других панелей
+        traps_tick(); // ловушки: новые срабатывания
+        traps_auto(); // ловушки: поставить на сайты панели, если включены
         guard_spawn(); // страж: если включён, его цикл проверок перезапускается каждые пять минут
         snapauto_tick(); // слепок по расписанию: запускается в фоне, если настал назначенный час
         digest_tick(); // раз в сутки: замер диска для прогноза и, если включена, утренняя сводка
@@ -5091,7 +5097,7 @@ switch ($cmd) {
         echo json_encode(site_config((string) ($argv[2] ?? '')), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         break;
     default:
-        if (!ext_dispatch($cmd, $argv) && !ai_dispatch($cmd) && !widget_dispatch($cmd, $argv) && !tools_dispatch($cmd, $argv) && !screen_dispatch($cmd, $argv) && !snap_dispatch($cmd, $argv) && !checks_dispatch($cmd, $argv) && !nodes_dispatch($cmd, $argv) && !incidents_dispatch($cmd, $argv) && !digest_dispatch($cmd, $argv) && !adopt_dispatch($cmd, $argv) && !snapauto_dispatch($cmd, $argv) && !sandbox_dispatch($cmd, $argv) && !guard_dispatch($cmd, $argv) && !rules_dispatch($cmd, $argv)) {
+        if (!ext_dispatch($cmd, $argv) && !ai_dispatch($cmd) && !widget_dispatch($cmd, $argv) && !tools_dispatch($cmd, $argv) && !screen_dispatch($cmd, $argv) && !snap_dispatch($cmd, $argv) && !checks_dispatch($cmd, $argv) && !nodes_dispatch($cmd, $argv) && !incidents_dispatch($cmd, $argv) && !digest_dispatch($cmd, $argv) && !adopt_dispatch($cmd, $argv) && !snapauto_dispatch($cmd, $argv) && !sandbox_dispatch($cmd, $argv) && !guard_dispatch($cmd, $argv) && !rules_dispatch($cmd, $argv) && !traps_dispatch($cmd, $argv)) {
             fail('Неизвестная команда');
         }
 }

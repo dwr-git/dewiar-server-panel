@@ -99,7 +99,7 @@ function guard_can_block(): array
     return [true, 'правилами файрвола'];
 }
 
-/** Адреса, с которых за последние две недели работали в панели: их страж не закрывает никогда. */
+/** Адреса, с которых за последние две недели работали в панели, войдя в неё: их страж не закрывает никогда. */
 function guard_admin_ips(): array
 {
     $panel = is_file(PANEL_CFG) ? (array) (include PANEL_CFG) : [];
@@ -107,7 +107,9 @@ function guard_admin_ips(): array
     $out = [];
     foreach (array_slice(@file($file, FILE_IGNORE_NEW_LINES) ?: [], -3000) as $l) {
         $r = json_decode($l, true);
-        if (is_array($r) && (int) ($r[0] ?? 0) > time() - 14 * 86400 && filter_var((string) ($r[2] ?? ''), FILTER_VALIDATE_IP)) {
+        // Только действия вошедшего человека. Неудачная попытка входа записывается без имени («-»): если считать и её,
+        // любой, кто один раз ошибся паролем у входа в панель, на две недели стал бы для стража «своим».
+        if (is_array($r) && (int) ($r[0] ?? 0) > time() - 14 * 86400 && (string) ($r[1] ?? '-') !== '-' && ($r[5] ?? null) !== false && filter_var((string) ($r[2] ?? ''), FILTER_VALIDATE_IP)) {
             $out[(string) $r[2]] = true;
         }
     }
@@ -263,6 +265,9 @@ function guard_tick(): void
     $cfg = guard_cfg();
     if ($cfg['mode'] === 'off') {
         return;
+    }
+    if (function_exists('traps_tick')) {
+        traps_tick(); // обращение к приманке — точный признак атаки: смотрим их в том же ритме, что и журналы
     }
     if (!is_dir(GUARD_DIR)) {
         @mkdir(GUARD_DIR, 0700, true);

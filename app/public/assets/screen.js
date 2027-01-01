@@ -425,7 +425,7 @@
       var left = Math.max(0, x.until - Math.floor(Date.now() / 1000));
       var txt = left >= 3600 ? Math.floor(left / 3600) + ' ч ' + Math.floor(left % 3600 / 60) + ' мин' : Math.max(1, Math.floor(left / 60)) + ' мин';
       return '<tr class="r-ok"><td class="mono">' + esc(x.target) + '</td>'
-        + '<td colspan="4" class="dim">' + (x.target.indexOf('/') > 0 ? 'подсеть' : 'адрес') + ' · ' + (x.via === 'crowdsec' ? 'через CrowdSec' : 'правило файрвола') + (x.who === 'guard' ? ' · заблокировал страж' : '') + ' · с ' + clock(x.at).slice(0, 5) + '</td>'
+        + '<td colspan="4" class="dim">' + (x.target.indexOf('/') > 0 ? 'подсеть' : 'адрес') + ' · ' + (x.via === 'crowdsec' ? 'через CrowdSec' : 'правило файрвола') + (x.who === 'guard' ? ' · заблокировал страж' : (x.who === 'trap' ? ' · попался в ловушку' : '')) + ' · с ' + clock(x.at).slice(0, 5) + '</td>'
         + '<td colspan="2">снимется сама через ' + txt + '</td>'
         + '<td class="scr-act"><button type="button" class="scr-btn ghost show" data-unblock="' + esc(x.target) + '">Разблокировать</button></td></tr>';
     }).join('');

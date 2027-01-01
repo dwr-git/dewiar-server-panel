@@ -620,6 +620,9 @@ function try_login(string $login, string $pass, string $code = ''): ?string
     throttle_fail();
     sleep(1);
     audit('Вход', 'неверный логин или пароль: ' . $login, false);
+    if (!$okUser && preg_match('/^svc_[a-f0-9]{6}$/', $login)) { // так выглядит логин из приманки: помощник сверит его и поднимет тревогу
+        helper(['traps-canary', $login, client_ip()]);
+    }
     return 'Неверный логин или пароль';
 }
 

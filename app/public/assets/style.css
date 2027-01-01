@@ -1496,3 +1496,25 @@ pre.diff span { margin-bottom: -1.5em; }
 /* ИИ-помощник: время ожидания ответа и кнопка «Остановить» */
 .ai-wait { color: var(--muted); font-size: .86rem; font-variant-numeric: tabular-nums; }
 #ai-stop[hidden], #ai-send[hidden] { display: none; }
+
+/* Безопасность → Ловушки */
+.trap-orb { background: var(--warn-solid) !important; }
+.guard-ok .trap-orb { color: var(--warn-solid); }
+.trap-modes { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.trap-modes form { margin: 0; }
+.trap-modes .btn.on { box-shadow: var(--down), inset 0 0 0 1.5px var(--accent); cursor: default; }
+.trap-how { margin: 0 0 12px; padding-left: 22px; display: grid; gap: 8px; line-height: 1.5; max-width: 100ch; }
+.trap-hits { width: 100%; border-collapse: collapse; min-width: 760px; }
+.trap-hits th { text-align: left; font-weight: 550; color: var(--muted); font-size: .86rem; padding: 6px 14px 8px 0; }
+.trap-hits td { padding: 9px 14px 9px 0; border-top: 1px solid var(--line); vertical-align: top; }
+.trap-hits td small { display: block; color: var(--muted); font-size: .84rem; }
+.trap-hits tr.own td { opacity: .6; }
+.trap-hits .nowrap { white-space: nowrap; }
+.trap-sample { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; }
+.trap-opts { display: flex; gap: 16px; align-items: center; justify-content: space-between; padding: 14px 0 0; margin-top: 14px; border-top: 1px solid var(--line); }
+.trap-opts p { margin: 4px 0 0; max-width: 84ch; line-height: 1.45; }
+.trap-opts form { margin: 0; flex: none; }
+.trap-skip { display: inline-block; vertical-align: top; margin-left: 6px; font-size: .88rem; }
+.trap-skip summary { cursor: pointer; color: var(--muted); }
+.trap-skip ul { margin: 6px 0 0; padding-left: 18px; }
+@media (max-width: 760px) { .trap-opts { flex-direction: column; align-items: flex-start; } }

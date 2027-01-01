@@ -48,6 +48,8 @@ function page_security(): void
         page_security_iso();
     } elseif ($t === 'guard') {
         page_security_guard();
+    } elseif ($t === 'traps') {
+        page_security_traps();
     } else {
         page_security_check();
     }
