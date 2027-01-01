@@ -15,6 +15,14 @@ if (function_exists('posix_geteuid') && posix_geteuid() !== 0) {
 }
 putenv('PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin');
 putenv('HOME=/root');
+// Программы системы отвечают помощнику по-английски, на каком бы языке ни была настроена система: их ответы он разбирает.
+// На русской системе «apt list --upgradable» пишет «может быть обновлён с», и панель не видела ни одного обновления.
+// Прежний язык запоминается: им выводится то, что человек читает как есть (run_human).
+$GLOBALS['DWR_LOCALE'] = ['LANG' => getenv('LANG'), 'LC_ALL' => getenv('LC_ALL'), 'LC_MESSAGES' => getenv('LC_MESSAGES'), 'LANGUAGE' => getenv('LANGUAGE')];
+putenv('LC_ALL=C.UTF-8');
+putenv('LANG=C.UTF-8');
+putenv('LC_MESSAGES');
+putenv('LANGUAGE');
 // Время — по часам сервера: PHP без date.timezone считает по UTC и расходится с cron и журналами nginx
 if ((string) get_cfg_var('date.timezone') === '') { // в php.ini пояс не задан явно
     $tzName = trim((string) @file_get_contents('/etc/timezone'));
@@ -65,6 +73,21 @@ function run(array $cmd, ?string &$out = null): int
     $out = (string) stream_get_contents($pipes[1]);
     fclose($pipes[1]);
     return proc_close($p);
+}
+
+/** То же, что run, но на языке системы: для вывода, который человек читает как есть (например, ход «apt-get update»). */
+function run_human(array $cmd, ?string &$out = null): int
+{
+    $now = [];
+    foreach ((array) ($GLOBALS['DWR_LOCALE'] ?? []) as $k => $v) {
+        $now[$k] = getenv($k);
+        $v === false || $v === '' ? putenv($k) : putenv("$k=$v");
+    }
+    $rc = run($cmd, $out);
+    foreach ($now as $k => $v) {
+        $v === false ? putenv($k) : putenv("$k=$v");
+    }
+    return $rc;
 }
 
 function fail(string $msg, int $code = 1): void
@@ -2945,7 +2968,7 @@ function apt_upgradable(): string
         }
         return implode(':', $k);
     };
-    $file = '/var/lib/dewiar-checks/apt-upgradable.json';
+    $file = '/var/lib/dewiar-checks/apt-upgradable-c.json'; // «-c»: ответ на английском; прежний файл мог хранить ответ на языке системы
     $c = json_decode((string) @file_get_contents($file), true);
     if (is_array($c) && ($c['key'] ?? '') === $key() && time() - (int) ($c['time'] ?? 0) < 21600) {
         return (string) ($c['out'] ?? '');
@@ -3072,7 +3095,7 @@ function sec_refresh(): void
     if (!which(['apt-get'])) {
         fail('На этом сервере нет apt. Обновления проверяются средствами системы (yum или dnf) по SSH.');
     }
-    $rc = run(['apt-get', 'update'], $out);
+    $rc = run_human(['apt-get', 'update'], $out);
     echo trim((string) $out), "\n";
     exit($rc === 0 ? 0 : 1);
 }
