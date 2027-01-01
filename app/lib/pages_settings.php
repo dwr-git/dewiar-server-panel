@@ -25,7 +25,7 @@ function perf_block(): string
         }
     }
     $h .= '<p class="muted">Страницы, которые открывались дольше 3 секунд, и на что ушло время. Если панель тормозит, приложите этот список к сообщению об ошибке: он попадает в диагностику сам.</p>'
-        . '<table><thead><tr><th>Когда</th><th>Страница</th><th>Сколько</th><th>На что ушло время</th></tr></thead><tbody>';
+        . '<div class="scroll-x"><table><thead><tr><th>Когда</th><th>Страница</th><th>Сколько</th><th>На что ушло время</th></tr></thead><tbody>';
     foreach ($rows as $r) {
         $parts = [];
         $known = 0.0;
@@ -39,7 +39,7 @@ function perf_block(): string
         $h .= '<tr><td style="white-space:nowrap">' . date('d.m H:i', (int) $r[0]) . '</td><td>' . e($titles[(string) $r[1]] ?? (string) $r[1]) . '</td><td style="white-space:nowrap"><b>' . number_format((float) $r[3], 1, ',', ' ') . ' с</b></td><td>'
             . implode('<br>', $parts) . '</td></tr>';
     }
-    return $h . '</tbody></table><form method="post" action="?p=settings#speed" style="margin-top:14px">' . csrf_field() . '<input type="hidden" name="op" value="perf_clear"><button class="btn" type="submit">Очистить список</button></form></section>';
+    return $h . '</tbody></table></div><form method="post" action="?p=settings#speed" style="margin-top:14px">' . csrf_field() . '<input type="hidden" name="op" value="perf_clear"><button class="btn" type="submit">Очистить список</button></form></section>';
 }
 
 /**
@@ -189,10 +189,13 @@ function page_settings(): void
             . '<p class="muted">Если телефон потерян: в терминале сервера выполните <span class="mono">dewiar-panel 2fa-off</span></p>';
     } elseif (!empty($_SESSION['totp_new'])) {
         $sec = (string) $_SESSION['totp_new'];
+        $uri = 'otpauth://totp/Dewiar:' . rawurlencode((string) $me['login']) . '?secret=' . $sec . '&issuer=Dewiar';
         echo '<ol class="steps"><li>Откройте на телефоне приложение для кодов: Google Authenticator, Яндекс Ключ, Aegis или похожее.</li>'
-            . '<li>Выберите «Добавить аккаунт», затем «Ввести ключ вручную». Название — любое, например Dewiar Panel. Тип — по времени.</li>'
-            . '<li>Введите ключ:<div class="secret">' . e(implode(' ', str_split($sec, 4))) . '</div></li>'
-            . '<li>Введите сюда шесть цифр, которые покажет приложение:</li></ol>'
+            . '<li>Выберите «Добавить аккаунт» → «Сканировать QR-код» и наведите камеру на код:<div class="totp-qr" data-qr="' . e($uri) . '" hidden></div>'
+            . '<details class="totp-manual"><summary>Не получается отсканировать? Ввести ключ вручную</summary><p class="muted">В приложении выберите «Ввести ключ вручную». Название — любое, например Dewiar Panel. Тип — по времени.</p>'
+            . '<div class="secret">' . e(implode(' ', str_split($sec, 4))) . '</div></details></li>'
+            . '<li>Введите сюда шесть цифр, которые покажет приложение:</li></ol><script src="' . e(asset('qr.js')) . '" defer></script>'
+            . '<noscript><p class="muted">QR-код рисуется в браузере. Без JavaScript введите ключ вручную.</p></noscript>'
             . '<form method="post" action="?p=settings#totp" class="inline" autocomplete="off">' . csrf_field() . '<input type="hidden" name="op" value="totp_enable">'
             . '<label>Код из приложения <input name="code" inputmode="numeric" required autofocus placeholder="6 цифр" style="width:140px"></label><button class="btn primary" type="submit">Подтвердить и включить</button></form>';
     } else {

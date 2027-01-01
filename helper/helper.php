@@ -2757,19 +2757,98 @@ function db_names_soft(): array
     }));
 }
 
+/**
+ * Сколько места копия может занять, не навредив серверу. Ниже этой границы копия останавливается сама:
+ * 8% диска, но не меньше 5 ГБ. Считается место, доступное обычным программам: у корневого раздела есть ещё запас
+ * для root, и помощник (он работает от root) мог бы занять и его. Тогда сайтам, базам и самой панели стало бы
+ * некуда писать: именно так копия на 407 ГБ однажды остановила сервер.
+ */
+function backup_room(): float
+{
+    $total = (float) @disk_total_space(AUTO_DIR);
+    $floor = max(0.08 * $total, 5 * 1073741824.0);
+    $more = getenv('DEWIAR_BACKUP_FLOOR'); // для проверки на стенде: границу можно только поднять, не опустить
+    if ($more !== false && ctype_digit((string) $more)) {
+        $floor = max($floor, (float) $more);
+    }
+    return (float) @disk_free_space(AUTO_DIR) - $floor;
+}
+
+function backup_gb(float $bytes): string
+{
+    return number_format(max(0, $bytes) / 1073741824, 1, ',', ' ') . ' ГБ';
+}
+
+/**
+ * Упаковывает каталог и следит за свободным местом, пока идёт упаковка. Возвращает '' при успехе, 'space', если
+ * место подошло к границе (недописанный архив удаляется), или текст ошибки tar.
+ */
+function backup_tar(array $cmd, string $out): string
+{
+    $p = proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['pipe', 'w']], $pipes);
+    if (!is_resource($p)) {
+        return 'не удалось запустить tar';
+    }
+    stream_set_blocking($pipes[2], false);
+    $err = '';
+    while (true) {
+        $err = mb_substr($err . (string) stream_get_contents($pipes[2]), -2000);
+        $st = proc_get_status($p);
+        if (!$st['running']) {
+            $rc = (int) $st['exitcode'];
+            break;
+        }
+        if (backup_room() <= 0) {
+            proc_terminate($p, 15);
+            usleep(400000);
+            proc_terminate($p, 9);
+            proc_close($p);
+            @unlink($out);
+            return 'space';
+        }
+        usleep(400000);
+    }
+    fclose($pipes[2]);
+    proc_close($p);
+    if ($rc > 1) {
+        @unlink($out);
+        return trim($err) !== '' ? trim($err) : "tar завершился с кодом $rc";
+    }
+    return '';
+}
+
+/** Размер каталога в байтах; null, если посчитать не удалось или это заняло больше десяти минут. */
+function backup_du(string $dir): ?float
+{
+    $rc = run(['timeout', '600', 'du', '-sk', '-x', $dir], $o);
+    return $rc <= 1 && preg_match('/^(\d+)/', trim((string) $o), $m) ? (float) $m[1] * 1024 : null;
+}
+
 function backup_run(): void
 {
     $c = backup_cfg();
     if (!is_dir(AUTO_DIR)) {
         mkdir(AUTO_DIR, 0700, true);
     }
-    $total = (float) disk_total_space(AUTO_DIR);
-    if ($total > 0 && disk_free_space(AUTO_DIR) / $total < 0.05) {
-        fail('На диске меньше 5% свободного места, копия не создана. Удалите старые копии или освободите место.');
+    if (backup_room() <= 0) {
+        fail('На диске слишком мало свободного места, копия не создана. Удалите старые копии или освободите место.');
     }
     $dir = AUTO_DIR . '/' . date('Ymd-Hi');
     @mkdir($dir, 0700);
     $log = ['Начало: ' . date('d.m.Y H:i:s')];
+    $full = false; // место подошло к границе: дальше ничего не пишем
+    if ($c['db']) { // базы идут первыми: они маленькие и самые ценные, место под них должно найтись всегда
+        foreach (db_names_soft() as $name) {
+            if (backup_room() <= 0) {
+                $full = true;
+                $log[] = "ОШИБКА  база $name: не сохранена, на диске не осталось безопасного запаса места";
+                continue;
+            }
+            $log[] = mysqldump_to($name, "$dir/db-$name.sql", $err)
+                ? "готово  база $name (" . number_format(filesize("$dir/db-$name.sql.gz") / 1048576, 1, ',', ' ') . ' МБ)'
+                : "ОШИБКА  база $name: $err";
+        }
+    }
     if ($c['files']) {
         $seen = [];
         $sites = load_sites(false);
@@ -2780,9 +2859,31 @@ function backup_run(): void
                 $roots[$r] = (string) $s['domain'];
             }
         }
+        // Оценка до начала: сколько занимают файлы сайтов. Вложенные каталоги считаются один раз.
+        $raw = 0.0;
+        $known = true;
+        foreach (array_keys($roots) as $r) {
+            $inside = false;
+            foreach (array_keys($roots) as $other) {
+                $inside = $inside || ($other !== $r && strpos($r, $other . '/') === 0);
+            }
+            if (!$inside && substr_count($r, '/') >= 2) {
+                $b = backup_du($r);
+                $known = $known && $b !== null;
+                $raw += (float) $b;
+            }
+        }
+        $room = backup_room();
+        if ($known && $raw * 0.35 > $room) { // даже при хорошем сжатии не поместится: не начинаем
+            $log[] = 'ОШИБКА  файлы сайтов: занимают ' . backup_gb($raw) . ', а под копию на этом диске можно отдать ' . backup_gb($room)
+                . '. Копия файлов не создана. Настройте копии во внешнее хранилище на другом диске или освободите место.';
+            $full = true;
+        } elseif ($known && $raw > $room) {
+            $log[] = 'внимание: файлы сайтов занимают ' . backup_gb($raw) . ', под копию можно отдать ' . backup_gb($room) . '. Поместится ли копия, зависит от сжатия; если место подойдёт к концу, копия остановится сама.';
+        }
         foreach ($sites as $s) {
             $root = $s['root'] ? realpath($s['root']) : false;
-            if (!$root || !is_dir($root) || substr_count($root, '/') < 2 || isset($seen[$root])) {
+            if ($full || !$root || !is_dir($root) || substr_count($root, '/') < 2 || isset($seen[$root])) {
                 continue;
             }
             $seen[$root] = true;
@@ -2797,22 +2898,18 @@ function backup_run(): void
                 }
             }
             $out = "$dir/site-{$s['domain']}.tar.gz";
-            $rc = run(array_merge(['tar', '-czf', $out, '--warning=no-file-changed', '--anchored'], $skip, ['-C', dirname($root), basename($root)]), $o);
-            if ($rc > 1) {
-                @unlink($out);
-                $log[] = "ОШИБКА  сайт {$s['domain']}: " . trim((string) $o);
+            $res = backup_tar(array_merge(['tar', '-czf', $out, '--warning=no-file-changed', '--anchored'], $skip, ['-C', dirname($root), basename($root)]), $out);
+            if ($res === 'space') {
+                $full = true;
+                $log[] = "ОШИБКА  сайт {$s['domain']}: копия остановлена, на диске заканчивалось место. Недописанный архив удалён, остальные сайты не копировались. "
+                    . 'Серверу оставлен запас: сайты и базы работают как раньше.';
+            } elseif ($res !== '') {
+                $log[] = "ОШИБКА  сайт {$s['domain']}: " . mb_substr($res, -300);
             } else {
                 chmod($out, 0600);
                 $log[] = "готово  сайт {$s['domain']} (" . number_format(filesize($out) / 1048576, 1, ',', ' ') . ' МБ)'
                     . ($inner ? ', без каталогов вложенных сайтов (у них свои архивы): ' . implode(', ', $inner) : '');
             }
-        }
-    }
-    if ($c['db']) {
-        foreach (db_names_soft() as $name) {
-            $log[] = mysqldump_to($name, "$dir/db-$name.sql", $err)
-                ? "готово  база $name (" . number_format(filesize("$dir/db-$name.sql.gz") / 1048576, 1, ',', ' ') . ' МБ)'
-                : "ОШИБКА  база $name: $err";
         }
     }
     $limit = time() - $c['keep_days'] * 86400;
@@ -2895,11 +2992,12 @@ function backup_site(string $domain): void
     } else {
         mkdir($dir, 0700);
     }
-    $rc = run(['tar', '-czf', "$dir/$name", '--warning=no-file-changed', '-C', dirname($root), basename($root)], $o);
-    if ($rc > 1) {
+    $res = backup_room() <= 0 ? 'space' : backup_tar(['tar', '-czf', "$dir/$name", '--warning=no-file-changed', '-C', dirname($root), basename($root)], "$dir/$name");
+    if ($res !== '') {
         @unlink("$dir/$name");
         @rmdir($dir); // удалится, только если набор был создан сейчас и пуст
-        fail("Не удалось создать копию сайта $domain:\n" . mb_substr(trim((string) $o), -300));
+        fail($res === 'space' ? "Копия сайта $domain не создана: на диске заканчивалось место. Недописанный архив удалён, серверу оставлен запас."
+            : "Не удалось создать копию сайта $domain:\n" . mb_substr($res, -300));
     }
     chmod("$dir/$name", 0600);
     $mb = number_format(filesize("$dir/$name") / 1048576, 1, ',', ' ');

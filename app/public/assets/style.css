@@ -12,6 +12,7 @@
   --line: #d8dee7; --grid: #cfd6e0; --hover: rgba(255, 255, 255, .45);
   --overlay: rgba(31, 42, 58, .38); --pop-shadow: rgba(26, 36, 54, .35);
   --paper: #ffffff;
+  --qr-paper: #ffffff; /* подложка QR-кода: белая в любой теме */
   /* Текст */
   --text: #1f2a3a; --muted: #566274;
   --tip-bg: #1f2a3a; --tip-ink: #ffffff;
@@ -1558,7 +1559,11 @@ button.edge-btn { border: 0; background: none; padding: 0; cursor: pointer; font
 .ask-win form input { flex: 1; min-width: 0; }
 .ask-win footer { display: flex; justify-content: space-between; gap: 12px; padding: 0 16px 12px; font-size: .8rem; color: var(--muted); }
 @media (max-width: 760px) {
-  .edge-btn { width: 38px; height: 38px; }
+  /* На узком экране кнопки у правого края закрывали текст: здесь они лежат рядом внизу слева, а странице оставлен запас снизу */
+  .edge-rail { top: auto; bottom: 12px; left: 12px; right: auto; transform: none; flex-direction: row; border-radius: 14px; padding: 2px 4px; }
+  .edge-rail > * + * { border-top: 0; border-left: 1px solid var(--line); }
+  main { padding-bottom: 76px; }
+  .edge-btn { width: 40px; height: 40px; }
   .ask-open { right: 12px; bottom: 12px; padding: 11px 14px; }
   .ask-open span { display: none; }
   .ask-win { right: 12px; bottom: 12px; }
@@ -1576,3 +1581,9 @@ button.edge-btn { border: 0; background: none; padding: 0; cursor: pointer; font
 .dot.d-strike-a { background: var(--scr-bad); box-shadow: 0 0 6px var(--scr-bad); }
 .dot.d-strike-p { background: var(--scr-warn); box-shadow: 0 0 6px var(--scr-warn); }
 .dot.d-shield { background: transparent; box-shadow: inset 0 0 0 2px var(--scr-teal); }
+
+/* Настройки: QR-код двухфакторного входа. Код всегда чёрный на белом, в любой теме: иначе камера его не прочитает */
+.totp-qr { display: block; width: fit-content; margin: 12px 0 8px; padding: 8px; border-radius: 14px; background: var(--qr-paper); box-shadow: var(--up); line-height: 0; }
+.totp-qr[hidden] { display: none; }
+.totp-manual { margin: 6px 0 4px; }
+.totp-manual summary { cursor: pointer; color: var(--muted); font-size: .92rem; }
