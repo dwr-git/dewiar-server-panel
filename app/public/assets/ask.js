@@ -20,7 +20,26 @@
     log.scrollTop = log.scrollHeight;
     return el;
   }
+  /* Это окно сервер не видит. Под последним ответом всегда лежит кнопка, которая переносит тот же вопрос помощнику,
+     который видит сервер: вопрос подставляется в его поле, отправляет человек сам. Правило простое и от ответа модели не зависит. */
+  function hand(q) {
+    var old = log.querySelector('.ask-hand');
+    if (old) old.remove();
+    if (!q) return;
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ask-hand';
+    b.setAttribute('data-ask', q);
+    b.textContent = 'Нужно посмотреть на сервере? Задать этот вопрос ИИ-помощнику →';
+    log.appendChild(b);
+    log.scrollTop = log.scrollHeight;
+  }
+  function lastQuestion() {
+    for (var i = history.length - 1; i >= 0; i--) { if (history[i].role === 'user') return history[i].content; }
+    return '';
+  }
   history.forEach(function (m) { add(m.role === 'assistant' ? 'bot' : 'user', m.content); });
+  hand(lastQuestion());
   function show(on) {
     win.hidden = !on;
     open.hidden = on;
@@ -32,6 +51,7 @@
     busy = true;
     var chips = log.querySelector('.ask-chips');
     if (chips) chips.remove();
+    hand('');
     add('user', q);
     input.value = '';
     var wait = add('bot wait', 'Думаю…');
@@ -42,8 +62,13 @@
       .then(function (res) {
         busy = false;
         wait.remove();
-        if (!res || !res.ok) { add('bot bad', (res && res.error) || 'Помощник не ответил.'); return; }
+        if (!res || !res.ok) { // первая строка — объяснение панели; дословный ответ поставщика показываем коротко
+          var err = String((res && res.error) || 'Помощник не ответил.').split('\n'), rest = err.slice(1).join(' ').trim();
+          add('bot bad', err[0] + (rest ? '\n\n' + (rest.length > 200 ? rest.slice(0, 200) + '…' : rest) : ''));
+          return;
+        }
         add('bot', res.text);
+        hand(q);
         history.push({ role: 'user', content: q }, { role: 'assistant', content: res.text });
         keep();
         input.focus();

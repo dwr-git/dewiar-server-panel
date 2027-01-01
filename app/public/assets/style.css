@@ -1587,3 +1587,7 @@ button.edge-btn { border: 0; background: none; padding: 0; cursor: pointer; font
 .totp-qr[hidden] { display: none; }
 .totp-manual { margin: 6px 0 4px; }
 .totp-manual summary { cursor: pointer; color: var(--muted); font-size: .92rem; }
+
+/* Окно «Спросить»: перенос вопроса помощнику, который видит сервер */
+.ask-hand { align-self: flex-start; margin: 2px 0 4px; padding: 8px 12px; border: 1px dashed var(--line); border-radius: 12px; background: transparent; color: var(--ai-ink); font: inherit; font-size: .88rem; text-align: left; cursor: pointer; }
+.ask-hand:hover, .ask-hand:focus-visible { border-style: solid; border-color: var(--ai-a); outline: none; }
