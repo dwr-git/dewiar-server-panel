@@ -88,6 +88,7 @@ function api_actions(string $arg): array
         'sec_php_off' => ['php-unit-disable', $arg],
         'sec_php_on' => ['php-unit-enable', $arg],
         'sec_php_harden' => ['php-harden', $arg],
+        'sec_nginx_upgrade' => ['nginx-upgrade'], // обновление nginx: проверка настроек новой версией, сайтов до и после, возврат прежней версии
         'sec_php_move' => array_merge(['php-move'], array_pad(explode('>', $arg, 2), 2, '')), // все сайты панели с одной службы PHP на другую, каждый с проверкой и возвратом
         'dbtool_setup' => ['dbtool-setup'],
         'dbtool_off' => ['dbtool-off'],

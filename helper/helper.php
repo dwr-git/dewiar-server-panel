@@ -3058,6 +3058,11 @@ function security_report(): array
         }));
         $stamp = @filemtime('/var/lib/apt/periodic/update-success-stamp') ?: (@filemtime('/var/lib/apt/lists') ?: 0);
         $r['updates'] = ['total' => count($all), 'web' => $web, 'checked' => $stamp];
+        foreach ($all as $u) { // для nginx обновление идёт отдельной кнопкой, с проверкой сайтов и возвратом
+            if ($r['nginx'] && $u['pkg'] === ($r['nginx']['pkg'] ?? 'nginx')) {
+                $r['nginx']['upgrade'] = ['old' => $u['old'], 'new' => $u['new'], 'back' => nginx_upgrade_back([$u['pkg'] => [$u['old'], $u['new']]])];
+            }
+        }
     }
     return $r;
 }
@@ -3075,7 +3080,9 @@ function sec_refresh(): void
 function sec_upgrade(): void
 {
     $rep = security_report();
-    $pkgs = array_column($rep['updates']['web'] ?? [], 'pkg');
+    $pkgs = array_values(array_filter(array_column($rep['updates']['web'] ?? [], 'pkg'), function ($p) {
+        return !preg_match('/^(nginx|libnginx-mod)/', $p); // nginx обновляется своей кнопкой: с проверкой сайтов и возвратом прежней версии
+    }));
     if (!$pkgs) {
         fail('Для nginx, Apache и PHP обновлений в репозиториях нет. Нажмите «Проверить обновления» и повторите.');
     }
@@ -3089,6 +3096,220 @@ function sec_upgrade(): void
     $err = nginx_test_reload();
     echo $err === null ? "\nПакеты обновлены, nginx проверен и работает.\n" : "\nПакеты обновлены, но nginx сообщает об ошибке конфигурации:\n$err\n";
     exit(0);
+}
+
+/** Удаляет временный каталог со всем содержимым. Работает только внутри каталога проверок панели. */
+function tmp_tree_drop(string $dir): void
+{
+    if (strpos($dir, '/var/lib/dewiar-checks/') !== 0 || !is_dir($dir) || is_link($dir)) {
+        return;
+    }
+    foreach (scandir($dir) ?: [] as $f) {
+        if ($f === '.' || $f === '..') {
+            continue;
+        }
+        $path = "$dir/$f";
+        is_dir($path) && !is_link($path) ? tmp_tree_drop($path) : @unlink($path);
+    }
+    @rmdir($dir);
+}
+
+/**
+ * Что изменит обновление nginx: [план, ошибка]. План — [пакет => [прежняя версия, новая]]; вместе с nginx обновляются только
+ * его собственные пакеты (в Ubuntu это nginx-common и модули). Ничего не устанавливает.
+ */
+function nginx_upgrade_plan(): array
+{
+    $pkg = pkg_of(which([NGINX_BIN])) ?: 'nginx';
+    run(['apt-get', 'install', '-s', '--only-upgrade', $pkg], $sim);
+    if (preg_match_all('/^Remv (\S+)/m', (string) $sim, $rm)) {
+        return [[], 'Обновление nginx удалило бы пакеты: ' . implode(', ', $rm[1]) . '. Панель так не делает: разберитесь с помощником, почему.'];
+    }
+    preg_match_all('/^Inst (\S+) \[([^\]]+)\] \((\S+)/m', (string) $sim, $m, PREG_SET_ORDER);
+    $plan = [];
+    foreach ($m as $x) {
+        if (!preg_match('/^(nginx|libnginx-mod)/', $x[1])) {
+            return [[], "Вместе с nginx обновился бы пакет {$x[1]}, который к нему не относится. Панель обновляет только nginx: остальное ставьте обычным обновлением системы."];
+        }
+        $plan[$x[1]] = [$x[2], $x[3]];
+    }
+    if (!isset($plan[$pkg])) {
+        return [[], 'Обновления для nginx в репозиториях нет. Нажмите «Проверить обновления»: если в ответе есть ошибка репозитория, дело в ней.'];
+    }
+    return [$plan, ''];
+}
+
+/** Можно ли поставить обратно прежние версии пакетов из плана: они должны быть в репозитории или в кэше apt. */
+function nginx_upgrade_back(array $plan): bool
+{
+    foreach ($plan as $p => $v) {
+        run(['apt-cache', 'madison', $p], $mad);
+        $inRepo = (bool) preg_match('/\|\s*' . preg_quote($v[0], '/') . '\s*\|/', (string) $mad);
+        if (!$inRepo && !glob('/var/cache/apt/archives/' . $p . '_' . str_replace(':', '%3a', $v[0]) . '_*.deb')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Проверка нынешних настроек новой версией nginx до установки: пакет скачивается и распаковывается во временный каталог,
+ * оттуда запускается «nginx -t». Возвращает [true|false|null, текст]; null — проверить не получилось (это не отказ).
+ */
+function nginx_pretest(string $pkg, string $ver): array
+{
+    load_sites(false);
+    $main = array_keys($GLOBALS['NGX'])[0] ?? '/etc/nginx/nginx.conf';
+    foreach (array_keys($GLOBALS['NGX']) as $f) {
+        if (preg_match('/^\s*load_module\s/m', (string) @file_get_contents($f))) {
+            return [null, 'в настройках подключены отдельные модули nginx (load_module): они собраны под прежнюю версию, новой версией заранее их не проверить'];
+        }
+    }
+    $dir = '/var/lib/dewiar-checks/ngx-pretest-' . bin2hex(random_bytes(6));
+    if (!@mkdir($dir, 0700, true)) {
+        return [null, 'не удалось создать временный каталог'];
+    }
+    $p = @proc_open(['apt-get', 'download', "$pkg=$ver"], [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes, $dir, ['PATH' => (string) getenv('PATH'), 'LC_ALL' => 'C', 'DEBIAN_FRONTEND' => 'noninteractive']);
+    $dl = '';
+    if (is_resource($p)) {
+        $dl = (string) stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        proc_close($p);
+    }
+    $deb = glob("$dir/*.deb")[0] ?? '';
+    if ($deb === '' || run(['dpkg-deb', '-x', $deb, "$dir/x"], $o) !== 0) {
+        tmp_tree_drop($dir);
+        return [null, 'не удалось скачать или распаковать пакет новой версии' . (trim($dl) !== '' ? ': ' . mb_substr(trim($dl), -200) : '')];
+    }
+    $bin = '';
+    foreach (["$dir/x/usr/sbin/nginx", "$dir/x/usr/bin/nginx"] as $b) {
+        $bin = $bin === '' && is_file($b) ? $b : $bin;
+    }
+    if ($bin === '') { // в Ubuntu программа лежит в соседнем пакете: по этому пакету проверить нечем
+        tmp_tree_drop($dir);
+        return [null, 'в пакете новой версии нет самой программы nginx (она в соседнем пакете)'];
+    }
+    @chmod($bin, 0755);
+    $rc = run([$bin, '-t', '-c', $main], $out);
+    run([$bin, '-v'], $vout);
+    tmp_tree_drop($dir);
+    $name = preg_match('~nginx/(\S+)~', (string) $vout, $vm) ? $vm[1] : $ver;
+    return [$rc === 0, $rc === 0 ? "nginx $name принимает нынешние настройки" : "nginx $name НЕ принимает нынешние настройки:\n" . mb_substr(trim((string) $out), 0, 800)];
+}
+
+/** Работает ли nginx и на той ли программе, что лежит на диске (после обновления пакета прежняя может остаться в памяти). */
+function nginx_running_fresh(): array
+{
+    $active = run(['systemctl', 'is-active', 'nginx'], $a) === 0 && trim((string) $a) === 'active';
+    $stale = false;
+    foreach (glob('/proc/[0-9]*/exe') ?: [] as $exe) {
+        $t = (string) @readlink($exe);
+        if (preg_match('~/nginx( \(deleted\))?$~', $t) && substr($t, -10) === ' (deleted)') {
+            $stale = true;
+        }
+    }
+    return [$active, $stale];
+}
+
+/**
+ * Обновление nginx с проверкой и возвратом: настройки проверяются новой версией до установки, ответы всех сайтов
+ * запоминаются, после установки сайты спрашиваются заново; если nginx не работает или сайт стал отвечать хуже,
+ * ставится обратно прежняя версия. Файлы настроек пакет не трогает (force-confold).
+ */
+function nginx_upgrade(): void
+{
+    if (!which(['apt-get']) || rpm_os()) {
+        fail('Обновление nginx кнопкой работает на Debian и Ubuntu.');
+    }
+    putenv('DEBIAN_FRONTEND=noninteractive');
+    [$plan, $why] = nginx_upgrade_plan();
+    if (!$plan) {
+        fail($why);
+    }
+    $pkg = pkg_of(which([NGINX_BIN])) ?: 'nginx';
+    [$old, $new] = $plan[$pkg];
+    $canBack = nginx_upgrade_back($plan);
+    echo "Обновление: " . implode(', ', array_map(function ($p, $v) {
+        return "$p {$v[0]} → {$v[1]}";
+    }, array_keys($plan), $plan)) . ".\n";
+    echo $canBack ? "Прежняя версия доступна: если что-то пойдёт не так, панель поставит её обратно.\n"
+        : "ВНИМАНИЕ: прежней версии нет ни в репозитории, ни в кэше: поставить её обратно панель не сможет. Проверки ниже выполняются все равно.\n";
+    if (run([NGINX_BIN, '-t'], $cur) !== 0) {
+        fail("Нынешние настройки nginx не проходят его собственную проверку. Сначала исправьте их, пакет не обновлялся:\n" . mb_substr(trim((string) $cur), 0, 600));
+    }
+    [$ok, $text] = nginx_pretest($pkg, $new);
+    echo $ok === null ? "Заранее проверить настройки новой версией не получилось: $text. Продолжаю с остальными проверками.\n" : "До установки: $text.\n";
+    if ($ok === false) {
+        fail("ПАКЕТ НЕ ОБНОВЛЯЛСЯ, сервер работает как раньше. Новая версия не запустилась бы с этими настройками: нажмите «Объяснить с ИИ», помощник покажет строку, которую нужно поправить.");
+    }
+    $before = fw_probe_sites();
+    echo 'До обновления: сайтов проверено ' . count($before) . ', отвечают ' . count(array_filter($before, function ($c) {
+        return fw_rank((int) $c) === 2;
+    })) . ".\n";
+    if (!is_dir(CONF_BAK)) {
+        mkdir(CONF_BAK, 0700, true);
+    }
+    $copy = CONF_BAK . '/nginx-before-upgrade-' . date('Ymd-His') . '.tar.gz';
+    run(['tar', '-czf', $copy, '-C', '/etc', 'nginx'], $o);
+    @chmod($copy, 0600);
+    $opts = ['-y', '-o', 'Dpkg::Options::=--force-confold', '-o', 'Dpkg::Options::=--force-confdef'];
+    $set = function (int $i) use ($plan): array {
+        return array_map(function ($p, $v) use ($i) {
+            return "$p={$v[$i]}";
+        }, array_keys($plan), $plan);
+    };
+    $rc = run(array_merge(['apt-get', 'install', '--only-upgrade'], $opts, $set(1)), $out);
+    $check = function () use ($before): array { // [причина отказа или '', сколько сайтов хуже]
+        [$active, $stale] = nginx_running_fresh();
+        if ($active && $stale) { // пакет заменён, а в памяти прежняя программа: запускаем новую
+            run(['systemctl', 'restart', 'nginx'], $o);
+            sleep(1);
+            [$active] = nginx_running_fresh();
+        }
+        if (!$active) {
+            run(['systemctl', 'start', 'nginx'], $o);
+            sleep(1);
+            [$active] = nginx_running_fresh();
+        }
+        if (!$active) {
+            run([NGINX_BIN, '-t'], $t);
+            return ['nginx не запускается: ' . mb_substr(trim((string) $t), 0, 400), 0];
+        }
+        sleep(2);
+        $bad = fw_worse($before, fw_probe_sites(null, microtime(true) + 70));
+        if ($bad) {
+            sleep(3);
+            $bad = fw_worse($before, fw_probe_sites(array_keys($bad), microtime(true) + 40));
+        }
+        if (!$bad) {
+            return ['', 0];
+        }
+        $lines = [];
+        foreach (array_slice($bad, 0, 12, true) as $d => $x) {
+            $lines[] = "  $d: было {$x[0]}, стало " . ($x[1] ?: 'нет ответа');
+        }
+        return ["стали отвечать хуже (" . count($bad) . "):\n" . implode("\n", $lines), count($bad)];
+    };
+    [$problem] = $rc === 0 ? $check() : ['установка пакета завершилась с ошибкой: ' . mb_substr(trim((string) $out), -500), 0];
+    if ($problem === '') {
+        run([NGINX_BIN, '-v'], $v);
+        echo "\nГОТОВО. nginx обновлён: версия пакета $new" . (preg_match('~nginx/(\S+)~', (string) $v, $vm) ? " (nginx {$vm[1]})" : '') . '. Все ' . count($before)
+            . " сайтов отвечают так же, как до обновления.\nКопия прежних настроек: $copy\n";
+        exit(0);
+    }
+    echo "\nПосле обновления: $problem\n";
+    if (!$canBack) {
+        fail("\nПрежней версии нет в репозитории: вернуть её панель не может. nginx остался на новой версии. Нажмите «Объяснить с ИИ».");
+    }
+    echo "\nВозвращаю прежнюю версию…\n";
+    $rc2 = run(array_merge(['apt-get', 'install', '--allow-downgrades'], $opts, $set(0)), $out2);
+    run(['systemctl', 'restart', 'nginx'], $o);
+    sleep(1);
+    [$problem2] = $check();
+    run([NGINX_BIN, '-v'], $v);
+    fail("NGINX ВОЗВРАЩЁН на прежнюю версию пакета $old" . ($rc2 === 0 ? '' : ' (установка прежней версии сообщила об ошибке: ' . mb_substr(trim((string) $out2), -300) . ')')
+        . ($problem2 === '' ? ', все сайты отвечают как до обновления.' : ".\nНа прежней версии то же самое: $problem2\nЗначит, причина, скорее всего, не в версии nginx, а совпала с обновлением по времени.")
+        . "\nНажмите «Объяснить с ИИ»: помощник разберёт, что произошло.");
 }
 
 /** Защитная мера: выключить HTTP/2 во всех конфигах nginx (с копиями и откатом). */
@@ -5734,6 +5955,9 @@ switch ($cmd) {
         break;
     case 'site-create':
         site_create();
+        break;
+    case 'nginx-upgrade':
+        nginx_upgrade();
         break;
     case 'php-move':
         php_move((string) ($argv[2] ?? ''), (string) ($argv[3] ?? ''));
