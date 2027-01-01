@@ -5173,8 +5173,9 @@ function sec_fw_on(): void
     run(['systemctl', 'stop', 'dewiar-fw-rollback.timer'], $o);
     run(['systemd-run', '--on-active=300', '--unit', 'dewiar-fw-rollback', which(['ufw']), 'disable'], $o);
     if (run(['ufw', '--force', 'enable'], $out) !== 0) {
+        run(['ufw', 'disable'], $o); // включение могло оборваться на середине: возвращаем «выключен», чтобы не осталось половины правил
         run(['systemctl', 'stop', 'dewiar-fw-rollback.timer'], $o);
-        fail("Файрвол не включился:\n$out");
+        fail("ФАЙРВОЛ НЕ ВКЛЮЧИЛСЯ и выключен обратно, сервер работает как до включения. Ответ программы ufw:\n" . mb_substr(trim((string) $out), 0, 600));
     }
     sleep(2);
     $after = fw_probe_sites(null, microtime(true) + 70);
