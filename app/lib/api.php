@@ -89,6 +89,7 @@ function api_actions(string $arg): array
         'sec_php_on' => ['php-unit-enable', $arg],
         'sec_php_harden' => ['php-harden', $arg],
         'sec_nginx_upgrade' => ['nginx-upgrade'], // обновление nginx: проверка настроек новой версией, сайтов до и после, возврат прежней версии
+        'sec_nginx_upgrade_result' => ['nginx-upgrade-result'], // отчёт фонового обновления nginx: окно спрашивает его, пока обновление идёт
         'sec_php_move' => array_merge(['php-move'], array_pad(explode('>', $arg, 2), 2, '')), // все сайты панели с одной службы PHP на другую, каждый с проверкой и возвратом
         'dbtool_setup' => ['dbtool-setup'],
         'dbtool_off' => ['dbtool-off'],
@@ -130,6 +131,14 @@ function api_handle(string $method): void
     }
     if (isset($map[$action])) {
         [$rc, $out] = helper($map[$action]);
+        if ($action === 'sec_nginx_upgrade_result') { // опрос раз в несколько секунд: не сбрасывает память и не пишется в журнал действий
+            $r = json_decode($out, true);
+            if (is_array($r) && $r['rc'] !== null) {
+                cache_clear(true);
+            }
+            echo json_encode(['ok' => $rc === 0, 'job' => is_array($r) ? $r : null], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+            exit;
+        }
         cache_clear((bool) preg_match(API_HEAVY_RESET, $action));
         if ($action === 'panel_check') { // помощник отвечает данными, человеку показываем обычный текст
             $v = json_decode($out, true);

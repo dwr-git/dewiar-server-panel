@@ -2988,7 +2988,14 @@ function pkg_origin(?string $pkg): ?string
         return null;
     }
     if (preg_match('/\*\*\*[^\n]*\n\s+\d+\s+(\S+)/', (string) $o, $m)) {
-        return $m[1] === '/var/lib/dpkg/status' ? 'нет в подключённых репозиториях' : (string) (parse_url($m[1], PHP_URL_HOST) ?: $m[1]);
+        if ($m[1] !== '/var/lib/dpkg/status') {
+            return (string) (parse_url($m[1], PHP_URL_HOST) ?: $m[1]);
+        }
+        // Установленной версии в репозиториях нет. Это ещё не значит, что пакет брошен: чаще в репозитории уже лежит версия новее.
+        if (preg_match('/^\s+\d+\s+(https?:\S+)/m', (string) $o, $r)) {
+            return (string) (parse_url($r[1], PHP_URL_HOST) ?: $r[1]) . ' (там уже версия новее установленной)';
+        }
+        return 'нет в подключённых репозиториях';
     }
     return null;
 }
@@ -3077,7 +3084,7 @@ function security_report(): array
             }
         }
         $web = array_values(array_filter($all, function ($u) {
-            return (bool) preg_match('/^(nginx|apache2|libapache2|php|fp2-|libnginx|openssl|libssl)/', $u['pkg']);
+            return (bool) preg_match('/^(nginx|apache2|libapache2|php|fp2-|fastpanel2-php|libnginx|openssl|libssl)/', $u['pkg']);
         }));
         $stamp = @filemtime('/var/lib/apt/periodic/update-success-stamp') ?: (@filemtime('/var/lib/apt/lists') ?: 0);
         $r['updates'] = ['total' => count($all), 'web' => $web, 'checked' => $stamp];
@@ -3333,6 +3340,50 @@ function nginx_upgrade(): void
     fail("NGINX ВОЗВРАЩЁН на прежнюю версию пакета $old" . ($rc2 === 0 ? '' : ' (установка прежней версии сообщила об ошибке: ' . mb_substr(trim((string) $out2), -300) . ')')
         . ($problem2 === '' ? ', все сайты отвечают как до обновления.' : ".\nНа прежней версии то же самое: $problem2\nЗначит, причина, скорее всего, не в версии nginx, а совпала с обновлением по времени.")
         . "\nНажмите «Объяснить с ИИ»: помощник разберёт, что произошло.");
+}
+
+const NGX_UP_LOG = '/var/lib/dewiar-checks/nginx-upgrade.log';
+const NGX_UP_RC  = '/var/lib/dewiar-checks/nginx-upgrade.rc';
+
+/** Состояние фонового обновления nginx: идёт ли оно, чем закончилось (rc) и что успело написать. */
+function nginx_upgrade_result(): array
+{
+    $rc = is_file(NGX_UP_RC) ? trim((string) file_get_contents(NGX_UP_RC)) : '';
+    $log = is_file(NGX_UP_LOG) ? (string) file_get_contents(NGX_UP_LOG, false, null, 0, 65536) : '';
+    $age = is_file(NGX_UP_LOG) ? time() - (int) filemtime(NGX_UP_LOG) : -1;
+    // «started» без итога дольше 15 минут — обновление оборвалось (например, сервер перезагрузили)
+    return ['started' => is_file(NGX_UP_LOG), 'running' => $rc === '' && $age >= 0 && $age < 900, 'rc' => $rc === '' ? null : (int) $rc, 'log' => $log, 'age' => $age];
+}
+
+/** Запускает обновление nginx отдельной задачей и сразу возвращается. Вторая задача, пока идёт первая, не запускается. */
+function nginx_upgrade_start(): void
+{
+    if (!which(['apt-get']) || rpm_os()) {
+        fail('Обновление nginx кнопкой работает на Debian и Ubuntu.');
+    }
+    if (nginx_upgrade_result()['running']) {
+        echo "Обновление nginx уже идёт.\n";
+        exit(0);
+    }
+    [$plan, $why] = nginx_upgrade_plan();
+    if (!$plan) {
+        fail($why);
+    }
+    if (!is_dir(dirname(NGX_UP_LOG))) {
+        mkdir(dirname(NGX_UP_LOG), 0755, true);
+    }
+    @unlink(NGX_UP_RC);
+    file_put_contents(NGX_UP_LOG, '');
+    chmod(NGX_UP_LOG, 0600);
+    $self = is_file('/usr/local/sbin/dewiar-helper') ? ['/usr/local/sbin/dewiar-helper'] : [PHP_BINARY, $_SERVER['SCRIPT_FILENAME']];
+    $job = implode(' ', array_map('escapeshellarg', array_merge($self, ['nginx-upgrade-run']))) . ' > ' . escapeshellarg(NGX_UP_LOG) . ' 2>&1; echo $? > ' . escapeshellarg(NGX_UP_RC);
+    $ok = which(['systemd-run']) && (run(['systemd-run', '--no-block', '--collect', '--quiet', '--unit', 'dewiar-nginx-upgrade-' . time(), 'sh', '-c', $job], $o) === 0
+        || run(['systemd-run', '--no-block', '--quiet', '--unit', 'dewiar-nginx-upgrade-' . time() . 'b', 'sh', '-c', $job], $o) === 0);
+    if (!$ok) {
+        run(['sh', '-c', "nohup sh -c " . escapeshellarg($job) . ' >/dev/null 2>&1 &'], $o);
+    }
+    echo "STARTED\n";
+    exit(0);
 }
 
 /** Защитная мера: выключить HTTP/2 во всех конфигах nginx (с копиями и откатом). */
@@ -5979,8 +6030,14 @@ switch ($cmd) {
     case 'site-create':
         site_create();
         break;
-    case 'nginx-upgrade':
+    case 'nginx-upgrade': // запуск в фоне: отчёт пишется в файл и переживает перезапуск nginx, через который может открываться сама панель
+        nginx_upgrade_start();
+        break;
+    case 'nginx-upgrade-run':
         nginx_upgrade();
+        break;
+    case 'nginx-upgrade-result':
+        echo json_encode(nginx_upgrade_result(), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
         break;
     case 'php-move':
         php_move((string) ($argv[2] ?? ''), (string) ($argv[3] ?? ''));

@@ -65,6 +65,47 @@
             }, 3000);
             return;
           }
+          if (res.ok && pending.action === 'sec_nginx_upgrade') { // обновление идёт в фоне: отчёт спрашиваем, пока оно не закончится
+            // Панель может сама открываться через nginx, а он во время обновления перезапускается: неудачный опрос не ошибка, спрашиваем дальше.
+            var t0 = Date.now();
+            text.textContent = 'Обновление идёт. nginx на несколько секунд перезапустится; окно дождётся отчёта само, обычно это меньше минуты.';
+            log.hidden = false;
+            log.textContent = '';
+            var ask = function () {
+              fetch('?p=api', { method: 'POST', headers: { 'X-CSRF': csrf }, body: new URLSearchParams({ action: 'sec_nginx_upgrade_result', arg: '' }), cache: 'no-store' })
+                .then(function (r) { return r.json(); })
+                .then(function (j) {
+                  var job = j && j.job;
+                  if (job && job.log) log.textContent = job.log;
+                  if (job && job.rc !== null) {
+                    success = job.rc === 0;
+                    done = true;
+                    text.textContent = success ? 'Готово.' : 'Не получилось. Подробности ниже.';
+                    var ex2 = document.getElementById('dlg-explain');
+                    if (ex2) {
+                      ex2.hidden = success;
+                      document.getElementById('dlg-ask').setAttribute('data-ask', 'Обновление nginx кнопкой в панели Dewiar Server Panel закончилось неудачей. Вот отчёт панели:\n\n' + (job.log || '').slice(0, 3500) + '\n\nОбъясни простыми словами, что произошло, и предложи, что делать. Менять что-либо только после моего подтверждения.');
+                    }
+                    ok.hidden = true;
+                    cancel.disabled = false;
+                    cancel.textContent = 'Закрыть';
+                    return;
+                  }
+                  if (job && !job.running && Date.now() - t0 > 20000) { throw new Error('stopped'); }
+                  setTimeout(ask, 2500);
+                })
+                .catch(function (e) {
+                  if ((e && e.message === 'stopped') || Date.now() - t0 > 600000) {
+                    text.textContent = 'Отчёт не пришёл. Обновите страницу: карточка nginx покажет, какая версия стоит сейчас.';
+                    ok.hidden = true; cancel.disabled = false; cancel.textContent = 'Закрыть'; done = true;
+                    return;
+                  }
+                  setTimeout(ask, 2500);
+                });
+            };
+            setTimeout(ask, 1500);
+            return;
+          }
           text.textContent = res.ok ? 'Готово.' : 'Не получилось. Подробности ниже.';
           log.textContent = res.log || '';
           log.hidden = !res.log;

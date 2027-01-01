@@ -52,7 +52,7 @@ function origin_line(array $c): string
         return 'Установлен не из пакета: обновляется вручную.';
     }
     $o = (string) ($c['origin'] ?? '');
-    $warn = stripos($o, 'fastpanel') !== false ? ' <b>Это репозиторий FastPanel: обновлений в нём может больше не быть.</b>' : '';
+    $warn = stripos($o, 'fastpanel') !== false ? ' Это репозиторий FASTPANEL: обновления приходят, пока он подключён и работает.' : '';
     return 'Пакет <span class="mono">' . e($c['pkg']) . '</span>, источник: ' . e($o !== '' ? $o : 'не определён') . '.' . $warn;
 }
 
@@ -312,6 +312,11 @@ function page_security_vuln(): void
         } elseif ($st[0] !== 'ok' && $p['upload_progress'] && $p['unit']) {
             $btn = action_btn('primary', 'sec_php_harden', (string) $p['unit'], 'Выключить upload_progress', 'Защитная настройка PHP ' . $v,
                 'Панель выключит session.upload_progress.enabled для PHP ' . $v . ' и перечитает настройки службы без остановки сайтов. Отслеживание хода загрузки файлов через сессию перестанет работать; обычную загрузку файлов на сайтах это не затрагивает.');
+        }
+        foreach ((array) ($d['updates']['web'] ?? []) as $u) { // для пакета этой версии в репозитории лежит обновление
+            if (!empty($p['pkg']) && $u['pkg'] === $p['pkg'] && $st[0] !== 'ok') {
+                $lines[] = 'Для пакета есть обновление: <span class="mono">' . e($u['old']) . '</span> → <b class="mono">' . e($u['new']) . '</b>. Оно ставится кнопкой «Установить обновления веб-сервера и PHP» внизу страницы.';
+            }
         }
         // Сайты панели на версии без исправлений: предлагаем перевести их на ту, что сопровождается
         $sitesHere = (array) ($p['sites'] ?? []);
