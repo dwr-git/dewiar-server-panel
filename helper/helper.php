@@ -4654,7 +4654,7 @@ function fw_status(): array
     if (!which(['ufw'])) {
         return ['tool' => null, 'active' => false, 'rules' => [], 'pending' => false];
     }
-    run(['ufw', 'status'], $out);
+    $rc = run(['ufw', 'status'], $out);
     $rules = [];
     foreach (explode("\n", (string) $out) as $line) {
         if (preg_match('/^(\S.*?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(?: IN)?\s{2,}(.+)$/', trim($line), $m)) {
@@ -4662,7 +4662,71 @@ function fw_status(): array
         }
     }
     run(['systemctl', 'is-active', 'dewiar-fw-rollback.timer'], $t);
-    return ['tool' => 'ufw', 'active' => (bool) preg_match('/^Status:\s*active/mi', (string) $out), 'rules' => $rules, 'pending' => trim((string) $t) === 'active'];
+    return ['tool' => 'ufw', 'active' => (bool) preg_match('/^Status:\s*active/mi', (string) $out), 'rules' => $rules, 'pending' => trim((string) $t) === 'active',
+        'error' => $rc !== 0 ? mb_substr(trim((string) $out), 0, 300) : ''];
+}
+
+/**
+ * Почему не запускается ufw: он работает через программу iptables и отказывает, если та не отвечает.
+ * Возвращает [вид, объяснение]: none — iptables нет; link — ссылка ведёт в никуда; run — есть, но не запускается; other — iptables исправна.
+ */
+function fw_diag(array $paths = ['/usr/sbin/iptables', '/sbin/iptables']): array
+{
+    foreach ($paths as $p) {
+        if (!is_link($p) && !file_exists($p)) {
+            continue;
+        }
+        if (!file_exists($p)) { // ссылка есть, а того, на что она указывает, нет
+            $chain = [$p];
+            for ($i = 0, $t = $p; $i < 5 && is_link($t); $i++) {
+                $n = (string) readlink($t);
+                $t = $n !== '' && $n[0] === '/' ? $n : dirname($t) . '/' . $n;
+                $chain[] = $t;
+            }
+            return ['link', 'Программа iptables — это ссылка, которая ведёт в никуда: ' . implode(' → ', $chain) . ' (последнего файла нет).'];
+        }
+        $rc = run([$p, '-V'], $o);
+        return $rc !== 0
+            ? ['run', "Программа $p есть, но не запускается (код $rc): " . mb_substr(trim((string) $o), 0, 300)]
+            : ['other', "Сама программа iptables исправна ($p отвечает: " . mb_substr(trim((string) $o), 0, 80) . '), причина в другом.'];
+    }
+    return ['none', 'На сервере нет программы iptables, а ufw работает через неё.'];
+}
+
+/** Проверка до включения: запускается ли ufw вообще. Что можно починить безопасно, чинит. Пустая строка — всё в порядке. */
+function fw_preflight(bool $fix): string
+{
+    if (run(['ufw', 'status'], $out) === 0) {
+        return '';
+    }
+    [$kind, $why] = fw_diag();
+    if ($kind === 'other' && which(['python3']) && run(['python3', '-c', 'import ufw.common as c; print(c.iptables_dir)'], $dir) === 0
+        && preg_match('~^/[\w./-]+$~', trim((string) $dir)) && !in_array(rtrim(trim((string) $dir), '/'), ['/usr/sbin', '/sbin'], true)) {
+        // ufw собран с другим каталогом: он ищет iptables не там, где она лежит
+        [$k2, $w2] = fw_diag([rtrim(trim((string) $dir), '/') . '/iptables']);
+        if ($k2 !== 'other') {
+            $why = 'ufw ищет iptables в каталоге ' . trim((string) $dir) . '. ' . $w2;
+        }
+    }
+    $apt = which(['apt-get']) !== null && !rpm_os();
+    if ($fix && $apt && in_array($kind, ['none', 'link'], true)) {
+        putenv('DEBIAN_FRONTEND=noninteractive');
+        if ($kind === 'link' && which(['update-alternatives'])) {
+            echo "Ссылка на программу iptables ведёт в никуда. Возвращаю выбор системы по умолчанию.\n";
+            run(['update-alternatives', '--auto', 'iptables'], $o);
+            run(['update-alternatives', '--auto', 'ip6tables'], $o);
+        }
+        if (fw_diag()[0] !== 'other') {
+            echo "Устанавливаю пакет iptables: без него файрвол не работает.\n";
+            run(['apt-get', 'install', '-y', '--reinstall', 'iptables'], $o);
+        }
+        if (run(['ufw', 'status'], $out) === 0) {
+            echo "Исправлено, ufw запускается.\n";
+            return '';
+        }
+        [$kind, $why] = fw_diag();
+    }
+    return "Программа файрвола ufw на этом сервере не запускается. Её ответ:\n  " . mb_substr(trim((string) $out), 0, 300) . "\n$why";
 }
 
 /** Какие порты оставить открытыми при включении файрвола: всё, что слушает сейчас, кроме баз данных. */
@@ -4970,6 +5034,10 @@ function sec_fw_on(): void
 {
     if (!which(['ufw'])) {
         apt_install(['ufw']);
+    }
+    $pre = fw_preflight(true); // до любых правил: если ufw не запускается, на сервере ничего не меняем
+    if ($pre !== '') {
+        fail("ФАЙРВОЛ НЕ ВКЛЮЧЁН, на сервере ничего не изменилось.\n\n$pre\n\nНажмите «Объяснить с ИИ» под этим текстом: помощник посмотрит, почему программа не запускается.");
     }
     $plan = fw_plan();
     if (!$plan['allow']) {
