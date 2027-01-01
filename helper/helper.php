@@ -1747,6 +1747,8 @@ function site_php_switch(array $m, array $new): array
     $note = [];
     if ($old) { // чего сайт может лишиться: модули, которые есть у прежней службы и нет у новой
         $miss = array_values(array_diff(php_modules($old['bin']), php_modules($new['bin'])));
+        // «random» — часть ядра PHP с версии 8.2, отдельным модулем он не ставится: в списке он только путал бы
+        $miss = array_values(array_diff($miss, version_compare($new['ver'], '8.2', '<') ? ['random'] : []));
         if ($miss) {
             $pk = array_values(array_unique(array_filter(array_map(function ($x) use ($new) {
                 return $new['src'] === 'system' ? php_module_pkg($x, $new['ver']) : '';
@@ -2086,7 +2088,7 @@ function php_move(string $from, string $to): void
     $use = php_unit_use($src['unit'], $src['pool_dir']);
     echo "Переведено сайтов: $done" . ($kept ? ", оставлено на прежней версии: $kept" : '') . ".\n";
     if ($use['pools'] === 0 || ($use['pools'] === 1 && is_file($src['pool_dir'] . '/www.conf') && !$kept)) {
-        echo 'У ' . php_label($src) . " больше нет сайтов панели. Её службу можно выключить кнопкой «Отключить автозапуск» на странице «Уязвимости».\n";
+        echo 'У ' . php_label($src) . " больше нет сайтов панели. Её службу можно выключить: на её карточке в «Уязвимостях» появилась кнопка «Остановить и отключить».\n";
     }
     exit($kept ? 1 : 0);
 }
