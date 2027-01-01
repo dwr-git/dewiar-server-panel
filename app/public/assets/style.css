@@ -1522,7 +1522,10 @@ pre.diff span { margin-bottom: -1.5em; }
 /* Жук и лампочка у правого края: остаются на месте при прокрутке */
 .edge-rail { position: fixed; right: 0; top: 50%; transform: translateY(-50%); z-index: 40; display: flex; flex-direction: column; padding: 4px 2px 4px 4px; border-radius: 16px 0 0 16px; background: var(--bg); box-shadow: var(--up); }
 .edge-btn { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; color: var(--text); transition: transform .15s ease; }
-.edge-btn + .edge-btn { border-top: 1px solid var(--line); border-radius: 0 0 12px 12px; }
+.edge-rail form { margin: 0; }
+.edge-rail > * + * { border-top: 1px solid var(--line); }
+button.edge-btn { border: 0; background: none; padding: 0; cursor: pointer; font: inherit; }
+.edge-btn.moon:hover svg, .edge-btn.moon:focus-visible svg { transform: rotate(-18deg); transition: transform .2s ease; }
 .edge-btn:hover, .edge-btn:focus-visible { transform: scale(1.12); }
 .ladybug .w { transform-box: view-box; transform-origin: 16px 11px; transition: transform .28s cubic-bezier(.3, 1.6, .5, 1); }
 .ladybug .w path { fill: var(--bad-solid); }
