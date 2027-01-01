@@ -4087,6 +4087,13 @@ function alerts_run(): void
                 $active['disk:' . $col[5]] = ["Диск {$col[5]} заполнен на $pct%", 86400, true];
             }
         }
+        foreach (sys_raid() as $md) { // зеркало дисков осталось без запаса: сообщаем сразу и напоминаем раз в неделю
+            if ($md['have'] < $md['need'] && $md['sync'] === '') {
+                $active['raid:' . $md['name']] = ["Зеркало дисков {$md['name']}" . ($md['mounts'] ? ' (' . implode(', ', $md['mounts']) . ')' : '')
+                    . " работает на {$md['have']} из {$md['need']} дисков" . ($md['failed'] ? ', отказал ' . implode(', ', $md['failed']) : '')
+                    . '. Если откажет ещё один, данные этого раздела пропадут. Подробности: «Безопасность» → «Проверка защиты».', 7 * 86400, true];
+            }
+        }
     }
     $mem = [];
     foreach (@file('/proc/meminfo') ?: [] as $line) {
@@ -4978,6 +4985,75 @@ function f2b_status(): array
     return ['installed' => true, 'active' => trim((string) $act) === 'active', 'jails' => $jails];
 }
 
+/**
+ * Программные зеркала дисков (mdadm) по /proc/mdstat: [[name, level, need, have, members, failed, mounts, sync]].
+ * need и have — сколько дисков должно быть в массиве и сколько работает; sync — идёт ли восстановление (текст) или ''.
+ */
+function sys_raid(string $mdstat = '/proc/mdstat', string $mounts = '/proc/mounts'): array
+{
+    $where = [];
+    foreach (@file($mounts, FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+        if (preg_match('~^/dev/(md\d+)(?:p\d+)?\s+(\S+)~', $l, $m)) {
+            $where[$m[1]][] = str_replace('\\040', ' ', $m[2]);
+        }
+    }
+    foreach (@file('/proc/swaps', FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+        if ($mdstat === '/proc/mdstat' && preg_match('~^/dev/(md\d+)(?:p\d+)?\s~', $l, $m)) {
+            $where[$m[1]][] = 'подкачка';
+        }
+    }
+    $res = [];
+    $text = (string) @file_get_contents($mdstat, false, null, 0, 65536);
+    if (!preg_match_all('/^(md\d+)\s*:\s*(\S+)\s+(?:\((?:auto-)?read-only\)\s+)?(raid\d+|linear|multipath)\s+([^\n]*)\n([^\n]*)(?:\n(\s+\[[=>.]+\][^\n]*))?/m', $text, $all, PREG_SET_ORDER)) {
+        return [];
+    }
+    foreach ($all as $m) {
+        if (!preg_match('/\[(\d+)\/(\d+)\]/', $m[5], $n)) {
+            continue; // raid0 и linear: запасных дисков нет, «работает на части дисков» к ним неприменимо
+        }
+        preg_match_all('/(\w+)\[\d+\](\((\w)\))?/', $m[4], $d, PREG_SET_ORDER);
+        $members = $failed = [];
+        foreach ($d as $x) {
+            if (($x[3] ?? '') === 'F') {
+                $failed[] = $x[1];
+            } elseif (($x[3] ?? '') !== 'S') {
+                $members[] = $x[1];
+            }
+        }
+        $res[] = ['name' => $m[1], 'level' => $m[3], 'need' => (int) $n[1], 'have' => (int) $n[2], 'members' => $members, 'failed' => $failed,
+            'mounts' => array_values(array_unique($where[$m[1]] ?? [])), 'sync' => preg_match('/(recovery|resync)\s*=\s*([\d.]+%)/', (string) ($m[6] ?? ''), $y) ? $y[2] : ''];
+    }
+    return $res;
+}
+
+/**
+ * На том ли ядре работает сервер, которое установлено в системе. image — есть ли его файл в /boot (null: в /boot ядер нет вовсе,
+ * так бывает у виртуальных серверов с ядром снаружи); modules — на месте ли его модули (по выборке из modules.dep).
+ */
+function sys_kernel(string $root = ''): array
+{
+    $rel = trim((string) @file_get_contents("$root/proc/sys/kernel/osrelease"));
+    $boot = [];
+    foreach (glob("$root/boot/vmlinuz-*") ?: [] as $f) {
+        $boot[] = substr(basename($f), 8);
+    }
+    usort($boot, 'version_compare');
+    $dir = "$root/lib/modules/$rel";
+    $mods = null; // неизвестно: модулей у ядра может не быть совсем
+    $dep = @file("$dir/modules.dep", FILE_IGNORE_NEW_LINES) ?: [];
+    if (count($dep) >= 20) {
+        $have = $asked = 0;
+        for ($i = 0, $step = max(1, intdiv(count($dep), 40)); $i < count($dep); $i += $step) {
+            $asked++;
+            $have += (int) file_exists($dir . '/' . strtok($dep[$i], ':'));
+        }
+        $mods = $have * 2 >= $asked;
+    } elseif ($rel !== '' && !is_dir($dir) && is_dir("$root/lib/modules") && count(glob("$root/lib/modules/*", GLOB_ONLYDIR) ?: []) > 0) {
+        $mods = false;
+    }
+    return ['release' => $rel, 'image' => $boot ? in_array($rel, $boot, true) : null, 'modules' => $mods, 'boot' => array_slice($boot, -4)];
+}
+
 function sec_audit(): array
 {
     $uid0 = [];
@@ -5004,7 +5080,7 @@ function sec_audit(): array
     return ['ssh' => sshd_conf(), 'ssh_fail' => ssh_failures(), 'fw' => fw_status(), 'plan' => fw_plan(), 'f2b' => f2b_status(), 'cs' => crowdsec_status(), 'ports' => listening_ports(),
         'apt' => which(['apt-get']) !== null && !rpm_os(),
         'autoupd' => which(['unattended-upgrade', 'unattended-upgrades']) !== null && (bool) preg_match('/Unattended-Upgrade\s+"1"/', $auto),
-        'sec_updates' => (int) $secUpd, 'reboot' => is_file('/var/run/reboot-required'), 'uid0' => $uid0, 'nopass' => $nopass,
+        'sec_updates' => (int) $secUpd, 'reboot' => is_file('/var/run/reboot-required'), 'raid' => sys_raid(), 'kernel' => sys_kernel(), 'uid0' => $uid0, 'nopass' => $nopass,
         'panel_https' => trim((string) @file_get_contents(PANEL_DOMAIN)) !== '', 'panel_2fa' => !empty($cfg['totp'])];
 }
 
