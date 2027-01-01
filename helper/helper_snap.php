@@ -554,7 +554,7 @@ function snap_apply(string $name, string $pass): array
     $sameLayout = ($man['options'] ?? []) == ['conf_dir' => $opt['conf_dir'], 'listen80' => $opt['listen80'], 'listen443' => $opt['listen443'], 'web_user' => $opt['web_user']];
     $phpBy = [];
     foreach ($opt['php'] as $p) {
-        $phpBy[$p['ver']] = $p;
+        $phpBy[$p['ver']] = $phpBy[$p['ver']] ?? $p; // одна версия может стоять дважды: берём первую, системную
     }
     if (!is_dir(META_DIR)) {
         mkdir(META_DIR, 0700, true);

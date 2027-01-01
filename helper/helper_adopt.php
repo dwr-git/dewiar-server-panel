@@ -167,7 +167,7 @@ function adopt_plan(string $domain): array
     }
     $root = rtrim((string) ($s['root'] ?? ''), '/');
     [$kind, $apache, $hint] = adopt_kind($s + ['domain' => $domain]);
-    $plan += ['kind' => $kind, 'apache' => $apache, 'root' => $root, 'php_hint' => $hint, 'php_choices' => array_column(php_versions(), 'ver'),
+    $plan += ['kind' => $kind, 'apache' => $apache, 'root' => $root, 'php_hint' => $hint, 'php_choices' => array_values(array_unique(array_column(php_versions(), 'ver'))),
         'www' => in_array("www.$domain", (array) ($s['names'] ?? []), true) || in_array("www.$domain", site_file_mates($sites, $domain), true), 'ssl' => !empty($s['ssl']) && !empty($s['cert']), 'new_root' => SITES_ROOT . "/$domain/public"];
     if ($kind !== 'proxy') {
         if ($root === '' || !is_dir($root)) {

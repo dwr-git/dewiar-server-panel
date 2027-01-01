@@ -275,8 +275,8 @@ function page_newsite(): void
         echo '<label class="check"><input type="radio" name="type" value="proxy"' . ($type === 'proxy' ? ' checked' : '') . '> Прокси на приложение (Node.js, Python и другие)</label></fieldset>';
         if ($php) {
             echo '<label>Версия PHP<select name="php_ver">';
-            foreach ($php as $v) {
-                echo '<option>' . e($v['ver']) . '</option>';
+            foreach (array_unique(array_column($php, 'ver')) as $ver) { // одна версия из двух источников: новый сайт получает системную
+                echo '<option>' . e($ver) . '</option>';
             }
             echo '</select><span class="muted">Используется только для PHP-сайта. Версию можно сменить позже.</span></label>';
         }
@@ -324,13 +324,16 @@ function page_site(string $domain): void
     if (!empty($site['managed'])) {
         echo '<section class="panel"><h2>Управление сайтом</h2>';
         if ($site['type'] === 'php') {
-            $opt = helper_json(['site-options']);
+            $opt = helper_json(['site-options', $domain]);
+            $cur = (string) ($opt['data']['php_current'] ?? '');
             echo '<form method="post" action="?p=config&amp;d=' . e(rawurlencode($domain)) . '" class="inline"><input type="hidden" name="csrf" value="' . e($_SESSION['csrf']) . '">'
                 . '<input type="hidden" name="op" value="php"><label>Версия PHP <select name="php_ver">';
-            foreach ($opt['data']['php'] ?? [] as $v) {
-                echo '<option' . ($v['ver'] === $site['php_ver'] ? ' selected' : '') . '>' . e($v['ver']) . '</option>';
+            foreach ($opt['data']['php'] ?? [] as $v) { // одна версия может стоять дважды, из системы и от FASTPANEL: это разные службы
+                $sel = $cur !== '' ? $v['unit'] === $cur : $v['ver'] === $site['php_ver'];
+                echo '<option value="' . e($v['unit']) . '"' . ($sel ? ' selected' : '') . '>' . e($v['ver'] . (($v['src'] ?? '') === 'fastpanel' ? ' — сборка FASTPANEL, без обновлений' : '')) . ($sel ? ' (сейчас)' : '') . '</option>';
             }
-            echo '</select></label><button class="btn primary" type="submit">Сменить версию</button></form>';
+            echo '</select></label><button class="btn primary" type="submit">Сменить версию</button></form>'
+                . '<p class="muted">Смена проходит незаметно для посетителей: панель поднимает пул новой версии рядом с прежним, проверяет на нём главную страницу и только потом переводит сайт. Если страница отвечает хуже, сайт остаётся на прежней версии.</p>';
         }
         echo '<p>' . action_btn('danger', 'site_delete', $domain, 'Удалить сайт', 'Удалить сайт ' . $domain,
             'Сайт будет отключён и убран из nginx. Файлы сайта останутся на сервере, их можно удалить вручную.', '?p=domains') . '</p></section>';
@@ -702,8 +705,8 @@ function page_apps(): void
             . '<form method="post" action="?p=apps" class="form">' . csrf_field() . '<input type="hidden" name="op" value="wordpress">'
             . '<label>Домен нового сайта<input name="domain" required placeholder="blog.example.com" value="' . e($keep ? ($_POST['domain'] ?? '') : '') . '"></label>'
             . '<label class="check"><input type="checkbox" name="www" value="1"> Добавить имя с www</label><div class="inline"><label>Версия PHP<select name="php_ver">';
-        foreach ($php as $v) {
-            echo '<option>' . e($v['ver']) . '</option>';
+        foreach (array_unique(array_column($php, 'ver')) as $ver) {
+            echo '<option>' . e($ver) . '</option>';
         }
         echo '</select></label><label>Язык<select name="lang"><option value="ru">Русский</option><option value="en">English</option></select></label></div>'
             . '<div class="form-foot"><span class="muted">Установка занимает до минуты.</span><button class="btn primary" type="submit">Установить WordPress</button></div></form>';

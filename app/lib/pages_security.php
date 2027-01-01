@@ -20,6 +20,32 @@ function sec_card(string $name, string $version, string $cls, string $state, arr
     return $h . '</ul>' . ($buttons !== '' ? '<footer>' . $buttons . '</footer>' : '') . '</article>';
 }
 
+/**
+ * Куда переводить сайты с версии PHP без исправлений: служба, которая сама не «красная». Сначала та же ветка (8.3 → 8.3 из
+ * другого источника), затем ближайшая ниже, затем ближайшая выше. null — переводить некуда.
+ */
+function php_move_target(array $from, array $all): ?array
+{
+    $br = function (array $p): string {
+        return implode('.', array_slice(explode('.', (string) $p['version']), 0, 2));
+    };
+    $same = $below = $above = null;
+    foreach ($all as $p) {
+        if (empty($p['unit']) || $p['unit'] === $from['unit'] || php_state(['used' => true] + $p)[0] === 'bad') {
+            continue;
+        }
+        $c = version_compare($br($p), $br($from));
+        if ($c === 0) {
+            $same = $same ?? $p;
+        } elseif ($c < 0) {
+            $below = $below && version_compare($br($below), $br($p), '>=') ? $below : $p;
+        } else {
+            $above = $above && version_compare($br($above), $br($p), '<=') ? $above : $p;
+        }
+    }
+    return $same ?? $below ?? $above;
+}
+
 function origin_line(array $c): string
 {
     if (empty($c['pkg'])) {
@@ -276,6 +302,27 @@ function page_security_vuln(): void
         } elseif ($st[0] !== 'ok' && $p['upload_progress'] && $p['unit']) {
             $btn = action_btn('primary', 'sec_php_harden', (string) $p['unit'], 'Выключить upload_progress', 'Защитная настройка PHP ' . $v,
                 'Панель выключит session.upload_progress.enabled для PHP ' . $v . ' и перечитает настройки службы без остановки сайтов. Отслеживание хода загрузки файлов через сессию перестанет работать; обычную загрузку файлов на сайтах это не затрагивает.');
+        }
+        // Сайты панели на версии без исправлений: предлагаем перевести их на ту, что сопровождается
+        $sitesHere = (array) ($p['sites'] ?? []);
+        if ($used && $st[0] === 'bad' && $p['unit'] && $sitesHere) {
+            $to = php_move_target($p, $d['php']);
+            $lines[] = 'На ней работают сайты панели: <b>' . e(implode(', ', $sitesHere)) . '</b>.'
+                . (stripos((string) ($p['origin'] ?? ''), 'нет в подключённых') !== false || empty($p['pkg']) ? ' Обновить эту сборку неоткуда.' : '');
+            if ($to) {
+                $toBr = implode('.', array_slice(explode('.', (string) $to['version']), 0, 2));
+                $lower = version_compare($toBr, implode('.', array_slice(explode('.', (string) $v), 0, 2)), '<');
+                $btn = action_btn('primary', 'sec_php_move', $p['unit'] . '>' . $to['unit'], 'Перевести сайты на PHP ' . $toBr, 'Перевести сайты на PHP ' . $to['version'],
+                    'Каждый сайт переводится отдельно. Панель поднимает для него пул на PHP ' . $to['version'] . ' рядом с прежним, спрашивает у нового пула главную страницу и сравнивает с прежним ответом. Если ответ тот же, nginx плавно переводится на новый пул; если хуже, сайт остаётся на прежней версии, и посетители ничего не замечают.'
+                    . ($lower ? ' Версия ' . $toBr . ' ниже нынешней: сайт, которому нужны возможности более новой версии, проверку не пройдёт и останется как есть.' : '')
+                    . ' Проверяется только главная страница.') . ($btn !== '' ? ' ' . $btn : '');
+            } else {
+                $lines[] = 'На сервере нет другой версии PHP с исправлениями, на которую их можно перевести.';
+            }
+        } elseif ($st[0] === 'bad' && $p['unit'] && !empty($p['active']) && !$sitesHere && (int) ($p['pools'] ?? 0) === 0) {
+            // Служба работает, но сайтов у неё не осталось (например, их только что перевели): её можно выключить
+            $lines[] = 'Сайтов у этой службы нет' . (!empty($p['idle']) ? ' (остался только пул из поставки пакета, на него никто не ссылается)' : '') . '.';
+            $btn = action_btn('primary', 'sec_php_off', (string) $p['unit'], 'Остановить и отключить', 'Отключить PHP ' . $v, 'Служба ' . $p['unit'] . ' будет остановлена и перестанет запускаться при загрузке сервера. Сайтов на ней нет, пакет не удаляется: включить можно обратно.') . ($btn !== '' ? ' ' . $btn : '');
         }
         if ($used && $st[0] !== 'ok' && $p['upload_progress']) {
             $lines[] = 'Включён <span class="mono">session.upload_progress.enabled</span>, через него работает одна из атак на сессии. Выключите в php.ini, если сайты его не используют.';

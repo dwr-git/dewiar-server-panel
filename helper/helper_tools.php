@@ -252,16 +252,71 @@ function php_unit_find(string $unit): array
     fail('Такой службы PHP на сервере нет');
 }
 
-/** Работает ли служба PHP-FPM, включён ли её автозапуск и сколько у неё пулов (по одному на сайт). */
+/** Тексты настроек веб-серверов одним куском: по ним ищется, ссылается ли кто-нибудь на сокет пула или на сборку PHP. */
+function web_conf_text(): string
+{
+    static $text = null;
+    if ($text !== null) {
+        return $text;
+    }
+    $text = '';
+    foreach (['/etc/nginx', '/etc/apache2', '/etc/httpd'] as $root) {
+        if (!is_dir($root)) {
+            continue;
+        }
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS | FilesystemIterator::FOLLOW_SYMLINKS), RecursiveIteratorIterator::LEAVES_ONLY);
+        $it->setMaxDepth(5);
+        $n = 0;
+        try {
+            foreach ($it as $f) {
+                if ($f->isFile() && $f->getSize() < 1048576 && ++$n < 4000 && strlen($text) < 33554432) {
+                    $body = (string) @file_get_contents($f->getPathname());
+                    $text .= "\n" . $body;
+                    // FASTPANEL подключает PHP сайту через маленький сценарий-обёртку: важна его первая строка с путём к php-cgi
+                    if (preg_match_all('/^\s*FcgidWrapper\s+"?([^"\s]+)/mi', $body, $w)) {
+                        foreach (array_unique($w[1]) as $wrap) {
+                            $text .= "\n" . (string) @file_get_contents($wrap, false, null, 0, 300);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            // каталог, который не читается, пропускаем: остальное уже собрано
+        }
+    }
+    return $text;
+}
+
+/**
+ * Работает ли служба PHP-FPM, включён ли её автозапуск и сколько у неё пулов с сайтами.
+ * Пул сайта панели считается всегда. Любой другой пул считается, только если на его адрес ссылаются настройки nginx или Apache:
+ * пул «www», который ставится вместе с пакетом и никем не используется, сайтом не является (idle — сколько таких).
+ * sites — сайты панели на этой службе.
+ */
 function php_unit_use(string $unit, string $poolDir = ''): array
 {
-    $pools = 0;
+    $pools = $idle = 0;
+    $sites = [];
     foreach ($poolDir !== '' ? (glob($poolDir . '/*.conf') ?: []) : [] as $f) {
-        $pools += preg_match('/^\s*\[[^\]]+\]/m', (string) @file_get_contents($f)) ? 1 : 0;
+        $body = (string) @file_get_contents($f);
+        if (!preg_match('/^\s*\[[^\]]+\]/m', $body)) {
+            continue;
+        }
+        if (strpos(basename($f), 'dewiar-') === 0) {
+            $pools++;
+            $sites[] = substr(basename($f), 7, -5);
+            continue;
+        }
+        preg_match_all('/^\s*listen\s*=\s*(\S+)/m', $body, $l);
+        $used = !$l[1]; // адрес не разобрали: считаем пул занятым, ошибиться здесь можно только в безопасную сторону
+        foreach ($l[1] as $addr) {
+            $used = $used || strpos(web_conf_text(), $addr[0] === '/' ? $addr : ':' . preg_replace('/^.*:/', '', $addr)) !== false;
+        }
+        $used ? $pools++ : $idle++;
     }
     run(['systemctl', 'is-active', $unit], $a);
     run(['systemctl', 'is-enabled', $unit], $e);
-    return ['active' => trim((string) $a) === 'active', 'enabled' => trim((string) $e) === 'enabled', 'pools' => $pools];
+    return ['active' => trim((string) $a) === 'active', 'enabled' => trim((string) $e) === 'enabled', 'pools' => $pools, 'idle' => $idle, 'sites' => $sites];
 }
 
 /** Отключает автозапуск службы PHP, которой не пользуется ни один сайт. Пакет не удаляется: включить можно обратно. */
@@ -360,7 +415,7 @@ function stack_install(string $what): void
     if ($what === 'php') {
         echo "Устанавливаю PHP-FPM и модули, которые нужны большинству сайтов…\n";
         apt_install(['php-fpm', 'php-mysql', 'php-curl', 'php-gd', 'php-mbstring', 'php-xml', 'php-zip', 'php-intl']);
-        foreach (php_versions() as $p) {
+        foreach (php_versions(true) as $p) {
             run(['systemctl', 'enable', '--now', $p['unit']], $o);
         }
         $v = php_versions();

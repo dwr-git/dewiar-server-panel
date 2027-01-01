@@ -81,12 +81,7 @@ function sandbox_set(string $domain, bool $on): void
         echo $on ? "Песочница у сайта $domain уже включена.\n" : "Песочница у сайта $domain и так выключена.\n";
         exit(0);
     }
-    $php = null;
-    foreach (php_versions() as $p) {
-        if ($p['ver'] === $m['php_ver']) {
-            $php = $p;
-        }
-    }
+    $php = site_php_inst($m);
     if (!$php) {
         fail("PHP-FPM {$m['php_ver']} на сервере не найден. Ничего не изменено.");
     }

@@ -1300,8 +1300,12 @@ function site_options(): array
         'php' => php_versions(), 'domains' => array_keys($sites)];
 }
 
-function php_versions(): array
+function php_versions(bool $fresh = false): array
 {
+    static $cache = null;
+    if ($cache !== null && !$fresh) {
+        return $cache;
+    }
     run(['systemctl', 'list-unit-files', '--type=service', '--no-legend', '--no-pager'], $out);
     $res = [];
     foreach (explode("\n", (string) $out) as $line) {
@@ -1325,10 +1329,15 @@ function php_versions(): array
         if (!$conf || !preg_match('/^\s*include\s*=\s*(\/\S+)\/\*\.conf\s*$/m', (string) @file_get_contents($conf), $mi) || !is_dir($mi[1])) {
             continue;
         }
-        $res[$m[2] . '.' . $m[3]] = ['ver' => $m[2] . '.' . $m[3], 'unit' => $unit, 'bin' => $mb[1], 'pool_dir' => $mi[1]];
+        // src: откуда служба. «fp2-» — сборка FASTPANEL: её пакеты не обновляются, если репозиторий FASTPANEL отключён.
+        $res[] = ['ver' => $m[2] . '.' . $m[3], 'unit' => $unit, 'bin' => $mb[1], 'pool_dir' => $mi[1], 'src' => $m[1] !== '' ? 'fastpanel' : 'system'];
     }
-    krsort($res, SORT_NATURAL);
-    return array_values($res);
+    // Одна и та же версия может стоять дважды: из системы и от прежней панели. Это разные службы, показываем обе;
+    // первой идёт системная, поэтому новые сайты и поиск по одному номеру версии попадают на неё.
+    usort($res, function ($a, $b) {
+        return version_compare($b['ver'], $a['ver']) ?: strcmp($b['src'], $a['src']);
+    });
+    return $cache = $res;
 }
 
 function gen_site_conf(array $m, ?bool $rules = null, ?bool $traps = null): string
@@ -1566,12 +1575,404 @@ function write_pool(array $m, array $php, string $webUser): void
 
 function find_php(string $ver): array
 {
+    $unit = preg_match('/-fpm(\.service)?$/', $ver) ? (preg_match('/\.service$/', $ver) ? $ver : $ver . '.service') : '';
     foreach (php_versions() as $p) {
-        if ($p['ver'] === $ver) {
+        if ($unit !== '' ? $p['unit'] === $unit : $p['ver'] === $ver) {
             return $p;
         }
     }
     fail("PHP-FPM версии $ver на сервере не найден");
+}
+
+/** Как называть службу PHP человеку: версия и откуда она. */
+function php_label(array $p): string
+{
+    return 'PHP ' . $p['ver'] . ($p['src'] === 'fastpanel' ? ' (сборка FASTPANEL)' : '');
+}
+
+/**
+ * Служба PHP, на которой сайт работает сейчас. Точный признак — в чьём каталоге лежит пул сайта: одна версия может стоять
+ * на сервере дважды, и номера версии тогда мало. Если пула нет нигде, берётся служба из сведений о сайте.
+ */
+function site_php_inst(array $m): ?array
+{
+    $byVer = null;
+    foreach (php_versions() as $p) {
+        if (is_file($p['pool_dir'] . "/dewiar-{$m['domain']}.conf")) {
+            return $p;
+        }
+        if (($m['php_unit'] ?? '') === $p['unit'] || ($byVer === null && empty($m['php_unit']) && $p['ver'] === ($m['php_ver'] ?? ''))) {
+            $byVer = $p;
+        }
+    }
+    return $byVer;
+}
+
+/** Модули PHP, загруженные в службу (по «php-fpm -m»), в нижнем регистре. */
+function php_modules(string $bin): array
+{
+    run([$bin, '-m'], $o);
+    $res = [];
+    foreach (explode("\n", (string) $o) as $l) {
+        $l = strtolower(trim($l));
+        if ($l !== '' && $l[0] !== '[' && preg_match('/^[a-z0-9_ ]+$/', $l)) {
+            $res[$l] = true;
+        }
+    }
+    return array_keys($res);
+}
+
+/** Пакет системы с модулем PHP: нужен только чтобы подсказать человеку название. Модули из основного пакета не перечислены. */
+function php_module_pkg(string $mod, string $ver): string
+{
+    $map = ['mysqli' => 'mysql', 'pdo_mysql' => 'mysql', 'mysqlnd' => 'mysql', 'pgsql' => 'pgsql', 'pdo_pgsql' => 'pgsql', 'sqlite3' => 'sqlite3', 'pdo_sqlite' => 'sqlite3',
+        'dom' => 'xml', 'simplexml' => 'xml', 'xml' => 'xml', 'xmlreader' => 'xml', 'xmlwriter' => 'xml', 'xsl' => 'xml',
+        'gd' => 'gd', 'curl' => 'curl', 'mbstring' => 'mbstring', 'zip' => 'zip', 'intl' => 'intl', 'bcmath' => 'bcmath', 'soap' => 'soap', 'gmp' => 'gmp',
+        'imagick' => 'imagick', 'redis' => 'redis', 'memcached' => 'memcached', 'apcu' => 'apcu', 'igbinary' => 'igbinary', 'msgpack' => 'msgpack',
+        'ldap' => 'ldap', 'imap' => 'imap', 'tidy' => 'tidy', 'bz2' => 'bz2', 'enchant' => 'enchant', 'snmp' => 'snmp', 'xmlrpc' => 'xmlrpc', 'zend opcache' => 'opcache'];
+    return isset($map[$mod]) ? "php$ver-{$map[$mod]}" : '';
+}
+
+/**
+ * Перечитывает настройки службы PHP и проверяет, что она после этого работает. PHP-FPM при перечитывании запускает себя заново
+ * и, если не может открыть сокет какого-нибудь пула, завершается целиком: без проверки вместе с одним пулом легли бы все сайты службы.
+ */
+function php_reload_alive(array $p): bool
+{
+    run(['systemctl', 'reload', $p['unit']], $o) === 0 || run(['systemctl', 'restart', $p['unit']], $o);
+    $alive = false;
+    for ($i = 0; $i < 15; $i++) { // полторы секунды: отказ при перезапуске виден не сразу
+        usleep(100000);
+        $alive = run(['systemctl', 'is-active', $p['unit']], $a) === 0 && trim((string) $a) === 'active';
+        if (!$alive && $i >= 4) {
+            break;
+        }
+    }
+    return $alive;
+}
+
+/** Служба PHP не пережила перечитывание: убираем пул, из-за которого это случилось, и запускаем её заново с прежними пулами. */
+function php_revive(array $p, string $badPool): bool
+{
+    if ($badPool !== '') {
+        @unlink($badPool);
+    }
+    run(['systemctl', 'restart', $p['unit']], $o);
+    for ($i = 0; $i < 30; $i++) {
+        usleep(100000);
+        if (run(['systemctl', 'is-active', $p['unit']], $a) === 0 && trim((string) $a) === 'active') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Запрос к пулу PHP напрямую, минуя nginx: так новый пул проверяется раньше, чем на него попадёт хоть один посетитель.
+ * Возвращает [код, размер тела, заголовок страницы] в том же виде, что adopt_probe, или null, если пул не ответил.
+ */
+function fcgi_probe(string $sock, array $m, bool $https): ?array
+{
+    $script = rtrim((string) $m['root'], '/') . '/index.php';
+    if (!is_file($script)) {
+        return null;
+    }
+    $fp = @stream_socket_client('unix://' . $sock, $en, $es, 4);
+    if (!$fp) {
+        return null;
+    }
+    stream_set_timeout($fp, 20);
+    $params = ['GATEWAY_INTERFACE' => 'CGI/1.1', 'SERVER_SOFTWARE' => 'nginx', 'SERVER_PROTOCOL' => 'HTTP/1.1', 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/', 'QUERY_STRING' => '',
+        'SCRIPT_NAME' => '/index.php', 'SCRIPT_FILENAME' => $script, 'DOCUMENT_ROOT' => rtrim((string) $m['root'], '/'), 'DOCUMENT_URI' => '/index.php',
+        'SERVER_NAME' => (string) $m['domain'], 'HTTP_HOST' => (string) $m['domain'], 'SERVER_ADDR' => '127.0.0.1', 'SERVER_PORT' => $https ? '443' : '80', 'REMOTE_ADDR' => '127.0.0.1', 'REMOTE_PORT' => '40000',
+        'HTTP_USER_AGENT' => 'DewiarPanel-PHP/1.0', 'HTTP_ACCEPT' => 'text/html', 'REDIRECT_STATUS' => '200', 'REQUEST_SCHEME' => $https ? 'https' : 'http'] + ($https ? ['HTTPS' => 'on'] : []);
+    $rec = function (int $type, string $data): string {
+        return pack('CCnnCC', 1, $type, 1, strlen($data), 0, 0) . $data;
+    };
+    $pairs = '';
+    foreach ($params as $k => $v) {
+        $pairs .= (strlen($k) < 128 ? chr(strlen($k)) : pack('N', strlen($k) | 0x80000000)) . (strlen($v) < 128 ? chr(strlen($v)) : pack('N', strlen($v) | 0x80000000)) . $k . $v;
+    }
+    fwrite($fp, $rec(1, pack('nCx5', 1, 0)) . $rec(4, $pairs) . $rec(4, '') . $rec(5, ''));
+    $read = function (int $n) use ($fp): ?string {
+        $buf = '';
+        while (strlen($buf) < $n) {
+            $chunk = fread($fp, $n - strlen($buf));
+            if ($chunk === false || $chunk === '') {
+                return null;
+            }
+            $buf .= $chunk;
+        }
+        return $buf;
+    };
+    $out = '';
+    $done = false;
+    while (($h = $read(8)) !== null) {
+        $a = unpack('Cver/Ctype/nid/nlen/Cpad/Cres', $h);
+        $data = $a['len'] > 0 ? $read($a['len']) : '';
+        if ($data === null || ($a['pad'] > 0 && $read($a['pad']) === null)) {
+            break;
+        }
+        if ($a['type'] === 6 && strlen($out) < 2097152) {
+            $out .= $data;
+        } elseif ($a['type'] === 3) {
+            $done = true;
+            break;
+        }
+    }
+    fclose($fp);
+    if (!$done) {
+        return null;
+    }
+    [$head, $body] = array_pad(preg_split('/\r?\n\r?\n/', $out, 2), 2, '');
+    $code = preg_match('/^Status:\s*(\d{3})/mi', (string) $head, $sm) ? (int) $sm[1] : 200;
+    return [$code, strlen((string) $body), preg_match('~<title[^>]*>(.*?)</title>~is', (string) $body, $tm) ? trim(mb_substr(html_entity_decode(strip_tags($tm[1])), 0, 120)) : ''];
+}
+
+/**
+ * Переводит сайт на другую службу PHP так, чтобы посетители этого не заметили, с проверкой и возвратом. Порядок:
+ *  1) у новой службы появляется пул сайта на своём сокете; прежний пул продолжает обслуживать сайт;
+ *  2) новый пул спрашивается напрямую и сравнивается с прежним: если он отвечает хуже, он убирается, сайт не затронут;
+ *  3) nginx переводится на новый сокет (плавно, без обрыва запросов), сайт проверяется ещё раз обычным запросом;
+ *  4) при ухудшении nginx возвращается на прежний сокет; при успехе прежний пул убирается.
+ * Возвращает [удалось ли, текст для человека].
+ */
+function site_php_switch(array $m, array $new): array
+{
+    $d = (string) $m['domain'];
+    $old = site_php_inst($m);
+    if ($old && $old['unit'] === $new['unit']) {
+        return [false, "Сайт $d уже работает на " . php_label($new) . '.'];
+    }
+    $note = [];
+    if ($old) { // чего сайт может лишиться: модули, которые есть у прежней службы и нет у новой
+        $miss = array_values(array_diff(php_modules($old['bin']), php_modules($new['bin'])));
+        if ($miss) {
+            $pk = array_values(array_unique(array_filter(array_map(function ($x) use ($new) {
+                return $new['src'] === 'system' ? php_module_pkg($x, $new['ver']) : '';
+            }, $miss))));
+            $note[] = 'У ' . php_label($new) . ' нет модулей, которые есть у ' . php_label($old) . ': ' . implode(', ', $miss) . '.'
+                . ($pk ? ' Пакеты системы с ними: ' . implode(' ', $pk) . '.' : '') . ' Проверяется только главная страница: если такой модуль нужен сайту на других страницах, верните прежнюю версию или поставьте пакет.';
+        }
+    }
+    $conf = is_file((string) $m['conf']) ? (string) file_get_contents($m['conf']) : '';
+    $oldPool = $old ? $old['pool_dir'] . "/dewiar-$d.conf" : '';
+    if (!$old || !is_file($oldPool) || substr_count($conf, "unix:{$m['sock']};") === 0) {
+        return site_php_switch_inplace($m, $new, $note); // адрес пула в настройках сайта не найден: переезд на том же сокете
+    }
+    $opt = site_options();
+    $site = null;
+    foreach (load_sites(false) as $s) {
+        if (($s['domain'] ?? '') === $d) {
+            $site = $s;
+        }
+    }
+    $https = !empty($m['ssl']);
+    $reload = function (array $p): void {
+        run(['systemctl', 'reload', $p['unit']], $o) === 0 || run(['systemctl', 'restart', $p['unit']], $o);
+    };
+    $m2 = $m;
+    // Адрес нового пула не должен совпасть ни с нынешним, ни с каким-либо существующим: два пула на одном адресе PHP-FPM
+    // не открывает, и новая служба при перечитывании завершилась бы вместе со всеми своими сайтами.
+    $tag = substr(md5($new['unit']), 0, 6);
+    for ($n = 1; $n < 50; $n++) {
+        $m2['sock'] = SOCK_DIR . "/$d.$tag" . ($n > 1 ? "-$n" : '') . '.sock';
+        clearstatcache(true, $m2['sock']);
+        if ($m2['sock'] !== $m['sock'] && !file_exists($m2['sock'])) {
+            break;
+        }
+    }
+    $newPool = $new['pool_dir'] . "/dewiar-$d.conf";
+    $drop = function () use ($newPool, $new): void { // убрать новый пул: сайт остаётся на прежнем, как и был
+        @unlink($newPool);
+        php_reload_alive($new) || php_revive($new, $newPool);
+    };
+    // 1. Новый пул рядом с прежним
+    file_put_contents($newPool, pool_text($m2, (string) $opt['web_user']));
+    if (run([$new['bin'], '-t'], $out) !== 0) {
+        unlink($newPool);
+        return [false, "Сайт $d не тронут: " . php_label($new) . " не принял настройки пула.\n" . mb_substr(trim((string) $out), -400)];
+    }
+    run(['systemctl', 'enable', $new['unit']], $o); // служба могла быть выключена как неиспользуемая: теперь у неё будет сайт
+    if (!php_reload_alive($new)) { // служба не пережила перечитывание с новым пулом: возвращаем её в работу без него
+        $back = php_revive($new, $newPool);
+        return [false, "Сайт $d не тронут и работает на " . php_label($old) . ".\n" . php_label($new) . ' не запустилась с пулом этого сайта. Пул убран, служба '
+            . ($back ? 'запущена заново с прежними сайтами; они могли быть недоступны несколько секунд.' : $new['unit'] . ' НЕ ЗАПУСКАЕТСЯ, её сайты сейчас не работают. Причина не в этом сайте: пул убран. Откройте «Сервер» → «Службы» или спросите ИИ-помощника, почему служба не стартует.')];
+    }
+    $up = false;
+    for ($i = 0; $i < 50 && !$up; $i++) {
+        clearstatcache(true, $m2['sock']);
+        $up = file_exists($m2['sock']);
+        if ($i === 25 && !$up) { // перечитыванием служба пул не подхватила: запускаем её заново
+            run(['systemctl', 'restart', $new['unit']], $o);
+        }
+        $up || usleep(100000);
+    }
+    if (!$up) {
+        $drop();
+        return [false, "Сайт $d не тронут: " . php_label($new) . ' не открыла сокет для сайта. Проверьте, что служба ' . $new['unit'] . ' запускается.'];
+    }
+    // 2. Новый пул напрямую, до посетителей
+    $was = fcgi_probe((string) $m['sock'], $m, $https);
+    $direct = '';
+    if ($was !== null && $was[0] >= 200 && $was[0] < 400) {
+        $now = fcgi_probe($m2['sock'], $m, $https);
+        $direct = $now === null ? 'новый пул не ответил на запрос главной страницы.' : str_replace('После переключения ', '', adopt_diff($was, $now));
+        if ($direct !== '') { // второй запрос: первый к только что поднятому пулу бывает неудачным
+            usleep(800000);
+            $now = fcgi_probe($m2['sock'], $m, $https);
+            $direct = $now === null ? 'новый пул не ответил на запрос главной страницы.' : str_replace('После переключения ', '', adopt_diff($was, $now));
+        }
+    }
+    $errLog = function () use ($d): string {
+        $lf = "/var/log/nginx/dewiar-$d.error.log";
+        if (!is_readable($lf)) {
+            return '';
+        }
+        run(['tail', '-n', '2', $lf], $tl);
+        return trim((string) $tl) !== '' ? "\nПоследние строки журнала ошибок сайта:\n" . mb_substr(trim(scrub((string) $tl)), 0, 700) : '';
+    };
+    if ($direct !== '') {
+        $drop();
+        return [false, "Сайт $d не тронут и работает на " . php_label($old) . ". Посетители ничего не заметили.\n"
+            . 'На ' . php_label($new) . ' главная страница отвечает иначе: ' . $direct . ($note ? "\n" . implode("\n", $note) : '')];
+    }
+    // 3. nginx на новый сокет
+    $before = $site ? adopt_probe($d, $site) : [0, 0, ''];
+    file_put_contents($m['conf'], str_replace("unix:{$m['sock']};", "unix:{$m2['sock']};", $conf));
+    $err = nginx_test_reload();
+    if ($err !== null) {
+        file_put_contents($m['conf'], $conf);
+        nginx_test_reload();
+        $drop();
+        return [false, "Сайт $d не тронут: nginx не принял настройки с новым адресом пула.\n" . mb_substr($err, 0, 400)];
+    }
+    usleep(400000);
+    $after = $site ? adopt_probe($d, $site) : [0, 0, ''];
+    $diff = $site && $before[0] >= 200 && $before[0] < 400 ? adopt_diff($before, $after) : '';
+    if ($diff !== '') {
+        usleep(1500000);
+        $after = adopt_probe($d, $site);
+        $diff = adopt_diff($before, $after);
+    }
+    if ($diff !== '') { // 4. Возврат: прежний пул всё это время работал
+        file_put_contents($m['conf'], $conf);
+        nginx_test_reload();
+        usleep(1200000); // прежние процессы nginx ещё секунду дообслуживают запросы по старым настройкам: новый пул убираем после них
+        $drop();
+        $back = adopt_probe($d, $site);
+        return [false, "Сайт $d возвращён на " . php_label($old) . ', сейчас он отвечает кодом ' . $back[0] . ".\n"
+            . 'На ' . php_label($new) . ' он отвечал иначе: ' . str_replace('После переключения ', '', $diff) . ($note ? "\n" . implode("\n", $note) : '') . $errLog()];
+    }
+    // Успех: прежний пул больше не нужен. Секунду ждём: прежние процессы nginx могут ещё дообслуживать запросы через него.
+    usleep(1000000);
+    unlink($oldPool);
+    php_reload_alive($old) || php_revive($old, $oldPool);
+    $m2['php_ver'] = $new['ver'];
+    $m2['php_unit'] = $new['unit'];
+    $m2['php_prev'] = $old['unit'];
+    file_put_contents(META_DIR . "/$d.json", json_encode($m2, JSON_UNESCAPED_SLASHES));
+    return [true, "Сайт $d переведён на " . php_label($new) . ' с ' . php_label($old) . '. Главная страница отвечает так же: код ' . $after[0]
+        . ($after[2] !== '' ? ', «' . $after[2] . '»' : '') . '. Новый пул проверен до переключения, запросы посетителей не обрывались.' . ($note ? "\n" . implode("\n", $note) : '')];
+}
+
+/**
+ * Запасной способ перевода, когда в настройках сайта не найден адрес его пула: пул переезжает на том же сокете.
+ * Между остановкой прежнего пула и запуском нового сайт около секунды отвечает ошибкой 502. Проверка и возврат те же.
+ */
+function site_php_switch_inplace(array $m, array $new, array $note = []): array
+{
+    $d = (string) $m['domain'];
+    $old = site_php_inst($m);
+    if ($old && $old['unit'] === $new['unit']) {
+        return [false, "Сайт $d уже работает на " . php_label($new) . '.'];
+    }
+    $opt = site_options();
+    $site = null;
+    foreach (load_sites(false) as $s) {
+        if (($s['domain'] ?? '') === $d) {
+            $site = $s;
+        }
+    }
+    $newPool = $new['pool_dir'] . "/dewiar-$d.conf";
+    $oldPool = $old ? $old['pool_dir'] . "/dewiar-$d.conf" : '';
+    $oldText = $oldPool !== '' && is_file($oldPool) ? (string) file_get_contents($oldPool) : '';
+    $reload = function (array $p): void {
+        run(['systemctl', 'reload', $p['unit']], $o) === 0 || run(['systemctl', 'restart', $p['unit']], $o);
+    };
+    // 1. Новый пул принимает ли служба: проверяем, пока сайт ещё работает на прежней
+    file_put_contents($newPool, pool_text($m, (string) $opt['web_user']));
+    if (run([$new['bin'], '-t'], $out) !== 0) {
+        unlink($newPool);
+        return [false, "Сайт $d не тронут: " . php_label($new) . " не принял настройки пула.\n" . mb_substr(trim((string) $out), -400)];
+    }
+    unlink($newPool); // появится на шаге 3: два пула на одном сокете одновременно не держим
+    // 2. Как сайт отвечает сейчас
+    $before = $site ? adopt_probe($d, $site) : [0, 0, ''];
+    // 3. Переключение
+    if ($oldPool !== '' && is_file($oldPool)) {
+        unlink($oldPool);
+        $reload($old);
+    }
+    file_put_contents($newPool, pool_text($m, (string) $opt['web_user']));
+    run(['systemctl', 'enable', $new['unit']], $o); // служба могла быть выключена как неиспользуемая: теперь у неё есть сайт
+    if (!php_reload_alive($new)) { // служба не пережила перечитывание: возвращаем её и прежний пул
+        $back = php_revive($new, $newPool);
+        if ($old && $oldText !== '') {
+            file_put_contents($oldPool, $oldText);
+            php_reload_alive($old) || php_revive($old, '');
+        }
+        return [false, "Сайт $d возвращён на " . ($old ? php_label($old) : 'прежние настройки') . '. ' . php_label($new) . ' не запустилась с пулом этого сайта; пул убран, служба '
+            . ($back ? 'запущена заново с прежними сайтами.' : $new['unit'] . ' НЕ ЗАПУСКАЕТСЯ, её сайты сейчас не работают. Причина не в этом сайте: пул убран. Откройте «Сервер» → «Службы» или спросите ИИ-помощника, почему служба не стартует.')];
+    }
+    $sockUp = function () use ($m): bool {
+        for ($i = 0; $i < 30; $i++) {
+            clearstatcache(true, $m['sock']);
+            if (file_exists($m['sock'])) {
+                return true;
+            }
+            usleep(100000);
+        }
+        return false;
+    };
+    if (!$sockUp()) { // служба не подхватила пул перечитыванием: запускаем её заново
+        run(['systemctl', 'restart', $new['unit']], $o);
+        $sockUp();
+    }
+    // 4. Проверка
+    $after = $site ? adopt_probe($d, $site) : [0, 0, ''];
+    $diff = $site && $before[0] >= 200 && $before[0] < 400 ? adopt_diff($before, $after) : (file_exists($m['sock']) ? '' : 'служба не открыла сокет сайта.');
+    if ($diff !== '' && $site) { // одна неудача ещё не вывод: первый запрос к только что поднятому пулу бывает медленным
+        usleep(1500000);
+        $after = adopt_probe($d, $site);
+        $diff = $before[0] >= 200 && $before[0] < 400 ? adopt_diff($before, $after) : '';
+    }
+    if ($diff !== '') { // 5. Возврат
+        @unlink($newPool);
+        $reload($new);
+        if ($old && $oldText !== '') {
+            file_put_contents($oldPool, $oldText);
+            $reload($old);
+            $sockUp();
+        }
+        $back = $site ? adopt_probe($d, $site) : [0, 0, ''];
+        $log = '';
+        foreach (["/var/log/nginx/dewiar-$d.error.log"] as $lf) {
+            if (is_readable($lf)) {
+                run(['tail', '-n', '3', $lf], $tl);
+                $log = trim(scrub((string) $tl));
+            }
+        }
+        return [false, "Сайт $d возвращён на " . ($old ? php_label($old) : 'прежние настройки') . ', сейчас он отвечает кодом ' . $back[0] . ".\n"
+            . 'На ' . php_label($new) . ' он отвечал иначе: ' . str_replace('После переключения ', '', $diff)
+            . ($note ? "\n" . implode("\n", $note) : '') . ($log !== '' ? "\nПоследние строки журнала ошибок сайта:\n$log" : '')];
+    }
+    $m['php_ver'] = $new['ver'];
+    $m['php_unit'] = $new['unit'];
+    $m['php_prev'] = $old ? $old['unit'] : '';
+    file_put_contents(META_DIR . "/$d.json", json_encode($m, JSON_UNESCAPED_SLASHES));
+    return [true, "Сайт $d переведён на " . php_label($new) . ($old ? ' с ' . php_label($old) : '') . '. Ответ главной страницы тот же: код ' . $after[0]
+        . ($after[2] !== '' ? ', «' . $after[2] . '»' : '') . '.' . ($note ? "\n" . implode("\n", $note) : '')];
 }
 
 function site_create(): void
@@ -1653,26 +2054,41 @@ function site_php(string $domain, string $ver): void
     if (!$m || $m['type'] !== 'php') {
         fail('Смена версии PHP кнопкой доступна для PHP-сайтов, созданных в панели. Для остальных измените конфигурацию в редакторе.');
     }
-    $new = find_php($ver);
-    if ($m['php_ver'] === $new['ver']) {
-        fail('Сайт уже работает на PHP ' . $ver);
+    [$ok, $text] = site_php_switch($m, find_php($ver));
+    echo $text, "\n";
+    exit($ok ? 0 : 1);
+}
+
+/**
+ * Переводит все сайты панели с одной службы PHP на другую, каждый со своей проверкой и возвратом.
+ * Сайт, который на новой службе ответил хуже, остаётся на прежней; остальные переводятся.
+ */
+function php_move(string $from, string $to): void
+{
+    $src = find_php($from);
+    $dst = find_php($to);
+    if ($src['unit'] === $dst['unit']) {
+        fail('Это одна и та же служба PHP.');
     }
-    $old = null;
-    foreach (php_versions() as $p) {
-        if ($p['ver'] === $m['php_ver']) {
-            $old = $p;
+    $done = $kept = 0;
+    foreach (glob($src['pool_dir'] . '/dewiar-*.conf') ?: [] as $f) {
+        $m = site_meta(substr(basename($f), 7, -5));
+        if (!$m || $m['type'] !== 'php') {
+            continue;
         }
+        [$ok, $text] = site_php_switch($m, $dst);
+        echo ($ok ? 'ГОТОВО  ' : 'ОСТАВЛЕН  '), $text, "\n\n";
+        $ok ? $done++ : $kept++;
     }
-    $opt = site_options();
-    if ($old) {
-        @unlink($old['pool_dir'] . "/dewiar-{$m['domain']}.conf");
-        run(['systemctl', 'reload', $old['unit']], $o) === 0 || run(['systemctl', 'restart', $old['unit']], $o);
+    if (!$done && !$kept) {
+        fail('У ' . php_label($src) . ' нет сайтов, созданных в панели: переводить нечего.');
     }
-    write_pool($m, $new, $opt['web_user']);
-    $m['php_ver'] = $new['ver'];
-    file_put_contents(META_DIR . "/{$m['domain']}.json", json_encode($m, JSON_UNESCAPED_SLASHES));
-    echo "Сайт {$m['domain']} переключён на PHP {$new['ver']}.\n";
-    exit(0);
+    $use = php_unit_use($src['unit'], $src['pool_dir']);
+    echo "Переведено сайтов: $done" . ($kept ? ", оставлено на прежней версии: $kept" : '') . ".\n";
+    if ($use['pools'] === 0 || ($use['pools'] === 1 && is_file($src['pool_dir'] . '/www.conf') && !$kept)) {
+        echo 'У ' . php_label($src) . " больше нет сайтов панели. Её службу можно выключить кнопкой «Отключить автозапуск» на странице «Уязвимости».\n";
+    }
+    exit($kept ? 1 : 0);
 }
 
 function site_delete(string $domain): void
@@ -1844,11 +2260,7 @@ function site_isolate(string $domain): void
     }
     $php = null;
     if ($m['type'] === 'php') {
-        foreach (php_versions() as $p) {
-            if ($p['ver'] === $m['php_ver']) {
-                $php = $p;
-            }
-        }
+        $php = site_php_inst($m);
         if (!$php) {
             fail("PHP-FPM {$m['php_ver']} на сервере не найден. Ничего не изменено.");
         }
@@ -2611,17 +3023,22 @@ function security_report(): array
         $bins += [$b => null];
     }
     $seen = [];
+    $src = array_column(php_versions(), 'src', 'unit');
     foreach ($bins as $bin => $unit) {
         run([$bin, '-v'], $o);
-        if (!preg_match('/PHP (\d+\.\d+\.\d+)/', (string) $o, $m) || isset($seen[$m[1]])) {
+        // Службы показываются все: одна версия может стоять дважды. Программа без службы с уже показанной версией — та же сборка.
+        if (!preg_match('/PHP (\d+\.\d+\.\d+)/', (string) $o, $m) || (!$unit && isset($seen[$m[1]]))) {
             continue;
         }
         $seen[$m[1]] = true;
         run([$bin, '-i'], $info);
         $pkg = pkg_of($bin);
         $use = $unit ? php_unit_use((string) $unit, $poolDirs[$unit] ?? '') : null; // работает ли служба и есть ли у неё сайты
-        $r['php'][] = ['version' => $m[1], 'unit' => $unit, 'bin' => $bin, 'pkg' => $pkg, 'origin' => pkg_origin($pkg),
-            'active' => $use ? $use['active'] : null, 'enabled' => $use ? $use['enabled'] : null, 'pools' => $use ? $use['pools'] : null, 'used' => $use ? $use['active'] : true, // остановленная служба не обслуживает ни один сайт
+        // Сборка без службы (у FASTPANEL это /opt/phpNN): используется, только если на неё ссылаются настройки веб-сервера
+        $refs = !$unit && preg_match('~^(/opt/php[^/]+)/~', (string) $bin, $pm) ? strpos(web_conf_text(), $pm[1] . '/') !== false : null;
+        $r['php'][] = ['version' => $m[1], 'unit' => $unit, 'bin' => $bin, 'pkg' => $pkg, 'origin' => pkg_origin($pkg), 'src' => $unit ? ($src[$unit] ?? 'system') : '',
+            'active' => $use ? $use['active'] : null, 'enabled' => $use ? $use['enabled'] : null, 'pools' => $use ? $use['pools'] : null, 'idle' => $use ? $use['idle'] : null,
+            'sites' => $use ? $use['sites'] : [], 'used' => $use ? $use['active'] : ($refs ?? true), 'refs' => $refs, // остановленная служба не обслуживает сайты
             'upload_progress' => (bool) preg_match('/session\.upload_progress\.enabled => On/i', (string) $info),
             'backport' => changelog_has($pkg, 'CVE-2026-129289')];
     }
@@ -5308,10 +5725,16 @@ switch ($cmd) {
     case 'site-options':
         $o = site_options();
         unset($o['domains']);
+        if (($argv[2] ?? '') !== '' && ($sm = site_meta(strtolower((string) $argv[2])))) { // на какой службе PHP сайт сейчас
+            $o['php_current'] = site_php_inst($sm)['unit'] ?? '';
+        }
         echo json_encode($o, JSON_UNESCAPED_SLASHES);
         break;
     case 'site-create':
         site_create();
+        break;
+    case 'php-move':
+        php_move((string) ($argv[2] ?? ''), (string) ($argv[3] ?? ''));
         break;
     case 'site-php':
         site_php((string) ($argv[2] ?? ''), (string) ($argv[3] ?? ''));
