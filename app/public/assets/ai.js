@@ -56,6 +56,41 @@
       return esc(t).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
     };
     var closeList = function () { if (list) { out.push('</' + list + '>'); list = null; } };
+    /* Таблица: строка ячеек через «|», под ней строка из чёрточек, дальше строки данных. Модели иногда ставят между строками
+       пустые строки — их пропускаем. Черта внутри `кода` ячейку не делит. */
+    var cells = function (row) {
+      var res = [], cur = '', code = false;
+      row = row.trim().replace(/^\|/, '').replace(/\|$/, '');
+      for (var k = 0; k < row.length; k++) {
+        var ch = row[k];
+        if (ch === '`') code = !code;
+        if (ch === '\\' && row[k + 1] === '|') { cur += '|'; k++; continue; }
+        if (ch === '|' && !code) { res.push(cur.trim()); cur = ''; continue; }
+        cur += ch;
+      }
+      res.push(cur.trim());
+      return res;
+    };
+    var isRow = function (l) { return /^\s*\|.*\|\s*$/.test(l || ''); };
+    var isSep = function (l) { return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l || '') && (l || '').indexOf('|') !== -1; };
+    var nextFilled = function (lines, k) { while (k < lines.length && lines[k].trim() === '') k++; return k; };
+    var tableAt = function (lines, n) {
+      if (!isRow(lines[n])) return null;
+      var s = nextFilled(lines, n + 1);
+      if (s >= lines.length || s - n > 2 || !isSep(lines[s])) return null;
+      var head = cells(lines[n]), align = cells(lines[s]).map(function (c) {
+        return /^:-+:$/.test(c) ? 'center' : (/-:$/.test(c) ? 'right' : '');
+      });
+      var cell = function (tag, c, k) { return '<' + tag + (align[k] ? ' style="text-align:' + align[k] + '"' : '') + '>' + inline(c || '') + '</' + tag + '>'; };
+      var html = '<div class="ai-table"><table><thead><tr>' + head.map(function (c, k) { return cell('th', c, k); }).join('') + '</tr></thead><tbody>', end = s;
+      for (var k = nextFilled(lines, s + 1); k < lines.length && k - end <= 2 && isRow(lines[k]) && !isSep(lines[k]); k = nextFilled(lines, k + 1)) {
+        var row = cells(lines[k]), tds = '';
+        for (var c = 0; c < head.length; c++) tds += cell('td', row[c], c);
+        html += '<tr>' + tds + '</tr>';
+        end = k;
+      }
+      return { html: html + '</tbody></table></div>', end: end };
+    };
     var parts = String(src).split(/```/);
     parts.forEach(function (part, i) {
       if (i % 2 === 1) { // блок кода
@@ -63,8 +98,12 @@
         out.push('<pre class="ai-code">' + esc(part.replace(/^[a-zA-Z0-9_-]*\n/, '').replace(/\n$/, '')) + '</pre>');
         return;
       }
-      part.split('\n').forEach(function (line) {
-        var m;
+      var lines = part.split('\n');
+      for (var n = 0; n < lines.length; n++) {
+        var line = lines[n], m, t = tableAt(lines, n);
+        if (t) { closeList(); out.push(t.html); n = t.end; continue; }
+        if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { closeList(); out.push('<hr>'); continue; }
+        if ((m = line.match(/^\s*>\s?(.*)$/))) { closeList(); out.push('<blockquote>' + inline(m[1]) + '</blockquote>'); continue; }
         if ((m = line.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)$/))) {
           var kind = /^\s*\d/.test(line) ? 'ol' : 'ul';
           if (list !== kind) { closeList(); out.push('<' + kind + '>'); list = kind; }
@@ -76,7 +115,7 @@
         } else {
           closeList(); out.push('<p>' + inline(line) + '</p>');
         }
-      });
+      }
     });
     closeList();
     return out.join('');
