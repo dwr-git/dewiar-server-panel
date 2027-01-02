@@ -40,6 +40,8 @@ function api_actions(string $arg): array
         'backup_delete' => ['backup-delete', $arg],
         'db_restore' => ['db-restore', $arg],
         'cron_delete' => ['cron-delete', $arg],
+        'cron_user_off' => ['cron-user-off', $arg], // задание в личном расписании пользователя: отключить (строка остаётся с пометкой)
+        'cron_user_on' => ['cron-user-on', $arg],
         'ftp_delete' => ['ftp-delete', $arg],
         'mail_flush' => ['mail-flush'],
         'mail_clear_frozen' => ['mail-clear-frozen'],

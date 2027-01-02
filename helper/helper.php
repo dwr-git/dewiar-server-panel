@@ -4206,7 +4206,91 @@ function cron_list(): array
             $users[] = $u;
         }
     }
-    return ['own' => cron_read(), 'other' => array_slice($other, 0, 300), 'users' => array_values(array_unique($users))];
+    return ['own' => cron_read(), 'other' => array_slice($other, 0, 300), 'personal' => cron_personal(), 'users' => array_values(array_unique($users))];
+}
+
+const CRON_OFF_MARK = '#dewiar-off ';
+
+/** Каталог личных расписаний пользователей (тех, что правят командой crontab -e): Debian и Ubuntu либо RHEL. */
+function cron_spool(): ?string
+{
+    foreach (['/var/spool/cron/crontabs', '/var/spool/cron'] as $d) {
+        if (is_dir($d)) {
+            return $d;
+        }
+    }
+    return null;
+}
+
+/** Задание из строки расписания: [команда, ключ строки]. Пустой массив для комментария, пустой строки и переменной. */
+function cron_line_job(string $line): array
+{
+    $line = trim($line);
+    if ($line === '' || $line[0] === '#' || preg_match('/^[A-Za-z_]+\s*=/', $line)) {
+        return [];
+    }
+    return [preg_match('/^(?:@\w+|(?:\S+\s+){5})\s*(.+)$/', $line, $m) ? trim($m[1]) : $line, substr(md5($line), 0, 12)];
+}
+
+/** Личные расписания пользователей: задания работающие и отключённые панелью. */
+function cron_personal(): array
+{
+    $out = [];
+    $d = cron_spool();
+    foreach ($d ? (scandir($d) ?: []) : [] as $u) {
+        if ($u[0] === '.' || !is_file("$d/$u") || !preg_match('/^[a-z_][a-z0-9_.-]*$/i', $u)) {
+            continue;
+        }
+        foreach (@file("$d/$u", FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+            $line = trim($line);
+            $off = strpos($line, CRON_OFF_MARK) === 0;
+            $job = $off ? trim(substr($line, strlen(CRON_OFF_MARK))) : $line;
+            if ($j = cron_line_job($job)) {
+                $out[] = ['user' => $u, 'line' => $job, 'cmd' => $j[0], 'off' => $off, 'key' => $j[1]];
+            }
+        }
+    }
+    return array_slice($out, 0, 400);
+}
+
+/**
+ * Отключает или снова включает задание в личном расписании пользователя. Строка не удаляется: ей ставится пометка
+ * «#dewiar-off», и планировщик перестаёт её выполнять. Остальные строки расписания не меняются.
+ */
+function cron_personal_set(string $arg, bool $on): void
+{
+    if (!preg_match('/^([a-z_][a-z0-9_.-]*):([a-f0-9]{12})$/i', $arg, $m) || !which(['crontab'])) {
+        fail('Задание не найдено.');
+    }
+    [, $user, $key] = $m;
+    if (run(['crontab', '-u', $user, '-l'], $cur) !== 0) {
+        fail("У пользователя $user нет личного расписания.");
+    }
+    $lines = explode("\n", rtrim((string) $cur, "\n"));
+    $hit = '';
+    foreach ($lines as $i => $line) {
+        $t = trim($line);
+        $isOff = strpos($t, CRON_OFF_MARK) === 0;
+        $job = $isOff ? trim(substr($t, strlen(CRON_OFF_MARK))) : $t;
+        $j = cron_line_job($job);
+        if ($j && $j[1] === $key && $isOff === $on) { // включаем отключённую, отключаем работающую
+            $lines[$i] = $on ? $job : CRON_OFF_MARK . $job;
+            $hit = $job;
+        }
+    }
+    if ($hit === '') {
+        fail($on ? 'Отключённого задания с такой строкой в расписании нет: возможно, его уже включили или удалили.' : 'Такого задания в расписании уже нет: возможно, его отключили или удалили. Обновите страницу.');
+    }
+    $tmp = (string) tempnam('/tmp', 'dwcron');
+    file_put_contents($tmp, implode("\n", $lines) . "\n");
+    $rc = run(['crontab', '-u', $user, $tmp], $o);
+    unlink($tmp);
+    if ($rc !== 0) {
+        fail("Планировщик не принял изменённое расписание, всё осталось как было:\n" . trim((string) $o));
+    }
+    echo $on ? "Задание пользователя $user снова включено:\n$hit\n"
+        : "Задание пользователя $user отключено и больше не запускается:\n$hit\n\nСтрока осталась в его расписании с пометкой «#dewiar-off». Включить снова: «Сервер» → «Планировщик» → «Личные расписания пользователей».\n";
+    exit(0);
 }
 
 function cron_add(): void
@@ -4481,6 +4565,15 @@ function mail_flush(): void
     exit($rc === 0 ? 0 : 1);
 }
 
+/** Текст без управляющих последовательностей терминала: задание, запустившее редактор или цветной вывод, оставляет их в письме. */
+function mail_clean_text(string $t): string
+{
+    $t = (string) preg_replace('/\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b[()][A-Za-z0-9]|\x1b[^\[()]/', '', $t);
+    $t = (string) preg_replace('/[\x00-\x08\x0b-\x1f\x7f]/', '', $t);
+    $t = (string) preg_replace('/[ \t]{4,}/', '   ', $t);
+    return trim((string) preg_replace('/\n[ \t]*(\n[ \t]*)+/', "\n", $t));
+}
+
 /** Заголовок письма в читаемом виде: «=?UTF-8?B?...?=» превращается в текст. */
 function mail_decode_header(string $h): string
 {
@@ -4529,7 +4622,7 @@ function mail_bounce_parse(string $body): array
             $r['user'] = $r['user'] !== '' ? $r['user'] : $x[1];
             $r['cron'] = $x[2];
         }
-        $r['excerpt'] = mb_substr(trim((string) $text), 0, 600);
+        $r['excerpt'] = mb_substr(mail_clean_text((string) $text), 0, 600);
     }
     return $r;
 }
@@ -4575,6 +4668,7 @@ function mail_dissect(string $queue, string $exim): array
     });
     $groups = [];
     $seen = 0;
+    $personal = null;
     foreach (array_slice($byRcpt, 0, 5, true) as $rcpt => $ids) {
         foreach (array_slice($ids, -6) as $id) {
             run([$exim, '-Mvb', $id], $body);
@@ -4599,6 +4693,15 @@ function mail_dissect(string $queue, string $exim): array
                 $groups[$key] = ['rcpt' => $rcpt, 'total' => count($ids), 'n' => 0, 'bounce' => $b['bounce'], 'src' => $src, 'user' => $b['user'], 'cron' => mb_substr($b['cron'], 0, 300),
                     'script' => $b['script'], 'subject' => $b['subject'], 'from' => $b['from'], 'to' => [], 'why' => $f['why'], 'why_ru' => mail_why_ru($f['why']), 'id' => $id,
                     'output' => $b['cron'] !== '' ? scrub($b['excerpt']) : '']; // отчёт планировщика — это вывод задания; тексты остальных писем наружу не отдаются
+                if ($b['cron'] !== '' && $b['user'] !== '') { // то же задание в личном расписании пользователя: его можно отключить кнопкой
+                    $personal = $personal ?? cron_personal();
+                    foreach ($personal as $pj) {
+                        if ($pj['user'] === $b['user'] && !$pj['off'] && $pj['cmd'] === trim($b['cron'])) {
+                            $groups[$key]['cron_key'] = $pj['user'] . ':' . $pj['key'];
+                            break;
+                        }
+                    }
+                }
             }
             $groups[$key]['n']++;
             $groups[$key]['id'] = $id;
@@ -4636,6 +4739,7 @@ function mail_show(string $id): void
     $text = (string) preg_replace_callback('/=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=(?:\s*=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=)*/', function ($m) { // темы вида «=?UTF-8?B?…?=» внутри возврата
         return mail_decode_header($m[0]);
     }, substr($body, 0, 12000));
+    $text = (string) preg_replace('/\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b[()][A-Za-z0-9]|\x1b[^\[()]|[\x00-\x08\x0b-\x1f\x7f]/', '', $text); // управляющие символы терминала
     echo scrub(implode("\n", $head) . "\n\n" . $text), $cut ? "\n\n… письмо длиннее, показано начало." : '', "\n";
     exit(0);
 }
@@ -6669,6 +6773,12 @@ switch ($cmd) {
         break;
     case 'db-restore':
         db_restore((string) ($argv[2] ?? ''));
+        break;
+    case 'cron-user-off':
+        cron_personal_set((string) ($argv[2] ?? ''), false);
+        break;
+    case 'cron-user-on':
+        cron_personal_set((string) ($argv[2] ?? ''), true);
         break;
     case 'cron-list':
         echo json_encode(cron_list(), JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);

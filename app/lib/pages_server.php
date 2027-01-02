@@ -170,6 +170,18 @@ function page_cron(): void
         echo '</tbody></table>';
     }
     echo '</section>';
+    if (!empty($res['data']['personal'])) {
+        echo '<section class="panel" id="personal"><h2>Личные расписания пользователей</h2><p class="muted">Задания, которые пользователи системы завели себе сами (командой <span class="mono">crontab</span>) или которые создала другая панель управления. '
+            . 'Отключённое задание не удаляется: его строка остаётся в расписании с пометкой и включается обратно кнопкой.</p><div class="pj-list">';
+        foreach ($res['data']['personal'] as $pj) {
+            echo '<div class="pj-item"><div class="pj-job"><b>' . e($pj['user']) . '</b>' . ($pj['off'] ? ' <span class="badge none">Отключено</span>' : '') . '<code' . ($pj['off'] ? ' class="muted"' : '') . '>' . e($pj['line']) . '</code></div><div>'
+                . ($pj['off']
+                    ? action_btn('', 'cron_user_on', $pj['user'] . ':' . $pj['key'], 'Включить снова', 'Включить задание пользователя ' . $pj['user'], 'Задание снова будет выполняться по расписанию: ' . $pj['line'])
+                    : action_btn('', 'cron_user_off', $pj['user'] . ':' . $pj['key'], 'Отключить', 'Отключить задание пользователя ' . $pj['user'], 'Задание перестанет запускаться: ' . $pj['line'] . ' Строка останется в расписании с пометкой, включить её снова можно кнопкой здесь же.'))
+                . '</div></div>';
+        }
+        echo '</div></section>';
+    }
     if ($res['data']['other']) {
         echo '<details class="panel"><summary><b>Другие задания на сервере</b> <span class="muted">' . count($res['data']['other']) . ', только просмотр</span></summary><table><tbody>';
         foreach ($res['data']['other'] as $o) {
@@ -377,6 +389,8 @@ function mail_dissect_block(array $dis, int $frozen): string
         $out .= '<p class="mq-tip">' . $tip . '</p><div class="mq-act">'
             . (can('admin') ? action_btn('', 'mail_show', (string) $g['id'], 'Показать письмо', 'Показать одно из этих писем', 'Панель покажет заголовки и текст одного письма из этой группы. Пароли и ключи в тексте будут скрыты. Письмо останется в очереди.')
                 . ' ' . action_btn('', 'mail_clear_rcpt', (string) $g['rcpt'], 'Удалить эти письма', 'Удалить замороженные письма для ' . $g['rcpt'], 'Замороженные письма для ' . $g['rcpt'] . ' (' . (int) $g['total'] . ') будут удалены из очереди без возможности восстановления. Если программа продолжает их отправлять, они появятся снова.') : '')
+            . (can('admin') && !empty($g['cron_key']) ? ' ' . action_btn('', 'cron_user_off', (string) $g['cron_key'], 'Отключить задание', 'Отключить это задание',
+                'Задание перестанет запускаться, и новые письма от него прекратятся: ' . $g['cron'] . ' Строка останется в расписании пользователя ' . $user . ' с пометкой; включить снова можно в «Планировщике».') : '')
             . ' ' . ai_ask_btn($ask) . '</div></div>';
     }
     return $out . '</div>';
