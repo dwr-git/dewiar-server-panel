@@ -4392,6 +4392,9 @@ function mail_info(): array
             $r['frozen'] = substr_count((string) $o, '*** frozen ***');
             $r['lines'] = array_slice(array_values(array_filter(explode("\n", (string) $o), 'strlen')), 0, 40);
             $r += mail_diagnose((string) $o, $exim);
+            if ($r['frozen'] > 0) {
+                $r['dissect'] = mail_dissect((string) $o, $exim);
+            }
         }
     } elseif ($r['mta'] === 'postfix') {
         run(['postqueue', '-p'], $o);
@@ -4476,6 +4479,185 @@ function mail_flush(): void
     $rc = $exim ? run([$exim, '-qff'], $out) : run(['postqueue', '-f'], $out);
     echo trim((string) $out), "\nЗапущена повторная отправка писем из очереди.\n";
     exit($rc === 0 ? 0 : 1);
+}
+
+/** Заголовок письма в читаемом виде: «=?UTF-8?B?...?=» превращается в текст. */
+function mail_decode_header(string $h): string
+{
+    $d = function_exists('iconv_mime_decode') ? @iconv_mime_decode($h, ICONV_MIME_DECODE_CONTINUE_ON_ERROR, 'UTF-8') : false;
+    return mb_substr(trim($d !== false && $d !== '' ? $d : $h), 0, 200);
+}
+
+/**
+ * Разбор письма-возврата Exim («Mail delivery failed»): кому исходное письмо не дошло и почему, что это было за письмо
+ * и какая программа его отправила. Для письма, которое возвратом не является, 'bounce' => false.
+ */
+function mail_bounce_parse(string $body): array
+{
+    $r = ['bounce' => false, 'failed' => [], 'subject' => '', 'from' => '', 'to' => '', 'script' => '', 'user' => '', 'cron' => '', 'excerpt' => ''];
+    if (!preg_match('/could not be delivered|delivery (has )?failed|has not been delivered|Delivery Status Notification/i', substr($body, 0, 2000))) {
+        return $r;
+    }
+    $r['bounce'] = true;
+    if (preg_match('/address(?:\(es\))? failed:[ \t]*\r?\n(.*?)(?:\r?\n-{4,}|\z)/s', $body, $m)) {
+        foreach (preg_split('/\r?\n[ \t]*\r?\n/', trim($m[1], "\r\n")) as $blk) {
+            $ls = array_values(array_filter(array_map('trim', explode("\n", $blk)), 'strlen'));
+            if ($ls && preg_match('/^\S+$/', $ls[0])) {
+                $r['failed'][] = ['addr' => mb_substr($ls[0], 0, 120), 'why' => mb_substr(implode(' ', array_slice($ls, 1)), 0, 400)];
+            }
+        }
+    }
+    if (preg_match('/^-{4,} This is a copy of the message.*$/m', $body, $mm, PREG_OFFSET_CAPTURE)) {
+        $orig = ltrim(substr($body, $mm[0][1] + strlen($mm[0][0])), "\r\n");
+        [$head, $text] = array_pad(preg_split('/\r?\n\r?\n/', $orig, 2), 2, '');
+        $head = (string) preg_replace('/\r?\n[ \t]+/', ' ', $head); // заголовок, перенесённый на несколько строк
+        foreach (['subject' => 'Subject', 'from' => 'From', 'to' => 'To'] as $k => $h) {
+            if (preg_match('/^' . $h . ':[ \t]*(.*)$/mi', $head, $x)) {
+                $r[$k] = mail_decode_header($x[1]);
+            }
+        }
+        if (preg_match('/^X-PHP-(?:Originating-)?Script:[ \t]*(.*)$/mi', $head, $x)) {
+            $r['script'] = mb_substr((string) preg_replace('/^\d+:/', '', trim($x[1])), 0, 200); // «1003:cron.php» — номер пользователя и имя скрипта
+        }
+        if (preg_match('/^Received: from (\S+) by \S+ with local/mi', $head, $x)) {
+            $r['user'] = $x[1];
+        }
+        if (preg_match('/^Cron <([^@>]+)@[^>]*>\s*(.+)$/', $r['subject'], $x)) { // планировщик шлёт владельцу всё, что задание вывело на экран
+            $r['user'] = $r['user'] !== '' ? $r['user'] : $x[1];
+            $r['cron'] = $x[2];
+        }
+        $r['excerpt'] = mb_substr(trim((string) $text), 0, 500);
+    }
+    return $r;
+}
+
+/** Причина отказа простыми словами. Незнакомая причина возвращается как есть. */
+function mail_why_ru(string $why): string
+{
+    $map = [
+        '/unrouteable address/i' => 'у этого адреса нет почтового ящика на сервере, и сервер не знает, куда доставить письмо',
+        '/sender (address |domain )?(rejected|verif|not found|invalid|unknown)|sender .{0,60}(does not exist|not exist|rejected)|domain of sender|envelope.?from/i' => 'почтовый сервер получателя не принял адрес отправителя: письмо отправлено от имени пользователя сервера, а не с настоящего ящика',
+        '/mailbox is full|quota|over ?quota/i' => 'ящик получателя переполнен',
+        '/retry time(out)? (not reached|exceeded)|all hosts .* have been failing|connection (refused|timed out)|no route to host/i' => 'почтовый сервер получателя не отвечает: сервер пробовал несколько раз и сдался',
+        '/spam|blocked|blacklist|block ?list|reputation|spf|dkim|dmarc|policy/i' => 'почтовый сервер получателя отверг письмо как нежелательное',
+        '/user unknown|no such user|unknown user|recipient address rejected|mailbox unavailable|invalid recipient|(mailbox|user|account|recipient)[^.]{0,40}(does not exist|not found)/i' => 'такого ящика у получателя нет',
+        '/relay (access )?denied|relay not permitted|relaying denied/i' => 'почтовый сервер получателя не принимает почту для этого адреса',
+    ];
+    foreach ($map as $re => $ru) {
+        if (preg_match($re, $why)) {
+            return $ru;
+        }
+    }
+    return '';
+}
+
+/**
+ * Что на самом деле лежит в замороженных письмах. Из очереди берётся по несколько свежих писем для каждого из главных
+ * получателей, каждое вскрывается и разбирается; одинаковые складываются в группы. Тексты писем наружу не отдаются, только
+ * тема, адреса, причина отказа и программа-отправитель.
+ */
+function mail_dissect(string $queue, string $exim): array
+{
+    $byRcpt = []; // получатель => ид замороженных писем, от старых к новым
+    $cur = null;
+    foreach (explode("\n", $queue) as $line) {
+        if (preg_match('/^\s*\S+\s+\S+\s+([A-Za-z0-9\-]{16,30})\s+<[^>]*>(.*)$/', $line, $m)) {
+            $cur = strpos($m[2], 'frozen') !== false ? $m[1] : null;
+        } elseif ($cur !== null && preg_match('/^\s+(?:[D+]\s+)?(\S+@\S+)\s*$/', $line, $m)) {
+            $byRcpt[$m[1]][] = $cur;
+        }
+    }
+    uasort($byRcpt, function ($a, $b) {
+        return count($b) <=> count($a);
+    });
+    $groups = [];
+    $seen = 0;
+    foreach (array_slice($byRcpt, 0, 5, true) as $rcpt => $ids) {
+        foreach (array_slice($ids, -6) as $id) {
+            run([$exim, '-Mvb', $id], $body);
+            $body = substr((string) $body, 0, 32768);
+            $b = mail_bounce_parse($body);
+            if (!$b['bounce']) { // не возврат: обычное письмо, которое сервер не смог доставить
+                run([$exim, '-Mvh', $id], $h);
+                $b['subject'] = preg_match('/^\d+\s+Subject:\s*(.+)$/mi', (string) $h, $x) ? mail_decode_header($x[1]) : '';
+                $b['from'] = preg_match('/^\d+F?\s+From:\s*(.+)$/mi', (string) $h, $x) ? mail_decode_header($x[1]) : '';
+                if (preg_match('/^Cron <([^@>]+)@[^>]*>\s*(.+)$/', $b['subject'], $x)) {
+                    $b['user'] = $x[1];
+                    $b['cron'] = $x[2];
+                }
+            }
+            $seen++;
+            $f = $b['failed'][0] ?? ['addr' => '', 'why' => ''];
+            $src = $b['cron'] !== '' ? 'cron' : ($b['script'] !== '' ? 'php' : ($b['user'] !== '' ? 'local' : ($b['bounce'] ? 'unknown' : 'plain')));
+            $subjKey = (string) preg_replace('/\d+/', '#', $b['subject']);
+            $dom = strtolower((string) substr((string) strrchr($f['addr'], '@'), 1));
+            $key = md5($rcpt . '|' . $src . '|' . $b['user'] . '|' . $b['cron'] . '|' . $b['script'] . '|' . $subjKey . '|' . $dom . '|' . preg_replace('/\d+/', '#', $f['why']));
+            if (!isset($groups[$key])) {
+                $groups[$key] = ['rcpt' => $rcpt, 'total' => count($ids), 'n' => 0, 'bounce' => $b['bounce'], 'src' => $src, 'user' => $b['user'], 'cron' => mb_substr($b['cron'], 0, 300),
+                    'script' => $b['script'], 'subject' => $b['subject'], 'from' => $b['from'], 'to' => [], 'why' => $f['why'], 'why_ru' => mail_why_ru($f['why']), 'id' => $id];
+            }
+            $groups[$key]['n']++;
+            $groups[$key]['id'] = $id;
+            if ($f['addr'] !== '' && !in_array($f['addr'], $groups[$key]['to'], true) && count($groups[$key]['to']) < 4) {
+                $groups[$key]['to'][] = $f['addr'];
+            }
+        }
+    }
+    $groups = array_values($groups);
+    usort($groups, function ($a, $b) {
+        return [$b['total'], $b['n']] <=> [$a['total'], $a['n']];
+    });
+    return ['groups' => $groups, 'seen' => $seen];
+}
+
+/** Одно письмо из очереди целиком: заголовки и текст. Пароли и ключи в тексте скрываются. */
+function mail_show(string $id): void
+{
+    $exim = which(['exim4', 'exim']);
+    if (!$exim || !preg_match('/^[A-Za-z0-9\-]{16,30}$/', $id)) {
+        fail('Письмо не найдено.');
+    }
+    if (run([$exim, '-Mvb', $id], $body) !== 0 || trim((string) $body) === '') {
+        fail('Такого письма в очереди уже нет: его доставили или удалили. Обновите страницу.');
+    }
+    run([$exim, '-Mvh', $id], $h);
+    $head = [];
+    foreach (explode("\n", (string) $h) as $l) {
+        if (preg_match('/^\d+[A-Z*]?\s+((?:From|To|Subject|Date|Reply-To):.*)$/i', $l, $m)) {
+            $head[] = mail_decode_header($m[1]);
+        }
+    }
+    $body = (string) $body;
+    $cut = strlen($body) > 12000;
+    $text = (string) preg_replace_callback('/=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=(?:\s*=\?[^?\s]+\?[BbQq]\?[^?\s]*\?=)*/', function ($m) { // темы вида «=?UTF-8?B?…?=» внутри возврата
+        return mail_decode_header($m[0]);
+    }, substr($body, 0, 12000));
+    echo scrub(implode("\n", $head) . "\n\n" . $text), $cut ? "\n\n… письмо длиннее, показано начало." : '', "\n";
+    exit(0);
+}
+
+/** Удаляет из очереди замороженные письма одного получателя. */
+function mail_clear_rcpt(string $addr): void
+{
+    $exim = which(['exim4', 'exim']);
+    if (!$exim || !which(['exiqgrep'])) {
+        fail('Удаление писем из очереди доступно только для Exim.');
+    }
+    if (!preg_match('/^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+$/', $addr)) {
+        fail('Неверный адрес получателя.');
+    }
+    run(['exiqgrep', '-z', '-i', '-r', '^' . preg_quote($addr, '/') . '$'], $o);
+    $ids = array_values(array_filter(array_map('trim', explode("\n", (string) $o)), function ($i) {
+        return (bool) preg_match('/^[A-Za-z0-9\-]{16,30}$/', $i);
+    }));
+    if (!$ids) {
+        fail("Замороженных писем для $addr в очереди нет.");
+    }
+    foreach (array_chunk($ids, 200) as $chunk) {
+        run(array_merge([$exim, '-Mrm'], $chunk), $o);
+    }
+    echo "Удалено замороженных писем для $addr: ", count($ids), ".\nЕсли программа продолжает их отправлять, они появятся снова: причина показана в блоке «Что в этих письмах».\n";
+    exit(0);
 }
 
 function mail_clear_frozen(): void
@@ -6510,6 +6692,12 @@ switch ($cmd) {
         break;
     case 'mail-flush':
         mail_flush();
+        break;
+    case 'mail-show':
+        mail_show((string) ($argv[2] ?? ''));
+        break;
+    case 'mail-clear-rcpt':
+        mail_clear_rcpt((string) ($argv[2] ?? ''));
         break;
     case 'mail-clear-frozen':
         mail_clear_frozen();

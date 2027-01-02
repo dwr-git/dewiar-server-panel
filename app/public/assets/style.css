@@ -1615,3 +1615,17 @@ button.edge-btn { border: 0; background: none; padding: 0; cursor: pointer; font
 .iso-proj summary { cursor: pointer; color: var(--muted); font-size: .85rem; padding: 3px 0; }
 .iso-proj details .iso-chips { margin-top: 8px; }
 .iso-chips a.in { color: var(--muted); }
+
+/* Почта: что лежит в замороженных письмах */
+.mq-h { margin: 22px 0 6px; }
+.mq-list { margin-bottom: 20px; }
+.mq-item { border-top: 1px solid var(--line); padding: 16px 0; min-width: 0; }
+.mq-src { font-size: 1rem; margin-bottom: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.mq-row { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 4px 14px; margin: 5px 0; overflow-wrap: anywhere; }
+.mq-row > span { color: var(--muted); font-size: .88rem; }
+.mq-row code { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; }
+.mq-tip { margin: 12px 0; max-width: 90ch; }
+.mq-act { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 620px) { .mq-row { grid-template-columns: minmax(0, 1fr); } }
+/* Таблицы с полосками на узком экране: длинное имя обрезается многоточием, а не раздвигает страницу */
+@media (max-width: 620px) { table.bars { table-layout: fixed; width: 100%; } table.bars td.barcell { width: 24%; min-width: 0; } table.bars td.num { width: 62px; } table.bars td.mono { max-width: none; } }

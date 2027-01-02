@@ -7,7 +7,7 @@ declare(strict_types=1);
  */
 
 /** Действия, доступные только администратору (остальные — с роли «Менеджер»). */
-const API_ADMIN_ONLY = '/^(service_|web_heal_|reboot|panel_|sec_|cron_|docker_|user_|alerts_|scan_|ai_|mail_autoclean|shot_setup|dbtool_|screen_|own_|nodes_|site_adopt|site_sandbox)/';
+const API_ADMIN_ONLY = '/^(service_|web_heal_|reboot|panel_|sec_|cron_|docker_|user_|alerts_|scan_|ai_|mail_autoclean|mail_show|mail_clear_rcpt|shot_setup|dbtool_|screen_|own_|nodes_|site_adopt|site_sandbox)/';
 
 /** Действия, после которых сбрасываются и тяжёлые кеши (безопасность, обновления, нагрузка). */
 const API_HEAVY_RESET = '/^(sec_|web_heal_|panel_|service_|reboot|docker_|user_|screen_)/';
@@ -43,6 +43,8 @@ function api_actions(string $arg): array
         'ftp_delete' => ['ftp-delete', $arg],
         'mail_flush' => ['mail-flush'],
         'mail_clear_frozen' => ['mail-clear-frozen'],
+        'mail_show' => ['mail-show', $arg], // одно письмо из очереди, пароли и ключи скрыты
+        'mail_clear_rcpt' => ['mail-clear-rcpt', $arg], // замороженные письма одного получателя
         'screen_block' => ['screen-block', $arg, client_ip()], // блокировка атакующего с «Экрана» (адрес или подсеть)
         'screen_trust' => ['screen-trust', $arg],     // отметить адрес своим: в тревогу не попадает
         'screen_untrust' => ['screen-untrust', $arg],
