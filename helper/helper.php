@@ -2218,15 +2218,50 @@ function iso_report(): array
             'type' => $m ? (string) $m['type'] : '', 'tmp' => !$m || $m['type'] !== 'php' ? null : (strpos($pool, "sys_temp_dir] = {$m['home']}/tmp") !== false ? 'own' : 'shared')];
         $byUser[$user][] = (string) $domain;
     }
+    // Сайт, каталог которого лежит внутри каталога другого сайта того же пользователя, — часть того же проекта: файлы у них общие
+    // по замыслу, разделять их незачем. Группой с общим пользователем считаются только РАЗНЫЕ проекты.
     $groups = [];
     foreach ($byUser as $user => $list) {
-        if (count($list) > 1) {
-            sort($list);
-            $groups[] = ['user' => (string) $user, 'sites' => $list];
+        if (count($list) < 2) {
+            continue;
         }
+        $real = [];
+        foreach ($list as $d) {
+            $real[$d] = rtrim((string) (realpath($rows[$d]['dir']) ?: $rows[$d]['dir']), '/') . '/';
+        }
+        usort($list, function ($a, $b) use ($real) {
+            return [strlen($real[$a]), $a] <=> [strlen($real[$b]), $b];
+        });
+        $projects = []; // главный сайт => вложенные
+        foreach ($list as $d) {
+            $top = null;
+            foreach (array_keys($projects) as $t) {
+                if (strpos($real[$d], $real[$t]) === 0) {
+                    $top = $t;
+                    break;
+                }
+            }
+            if ($top === null) {
+                $projects[$d] = [];
+            } else {
+                $projects[$top][] = $d;
+                $rows[$d]['inside'] = $top;
+            }
+        }
+        if (count($projects) < 2) {
+            continue; // один проект: делить пользователя ему не с кем
+        }
+        ksort($projects);
+        $pr = [];
+        foreach ($projects as $t => $inner) {
+            sort($inner);
+            $pr[] = ['site' => (string) $t, 'inner' => $inner];
+        }
+        sort($list);
+        $groups[] = ['user' => (string) $user, 'sites' => $list, 'projects' => $pr];
     }
     usort($groups, function ($a, $b) {
-        return count($b['sites']) <=> count($a['sites']);
+        return count($b['projects']) <=> count($a['projects']);
     });
     ksort($rows);
     return ['sites' => array_values($rows), 'groups' => $groups];

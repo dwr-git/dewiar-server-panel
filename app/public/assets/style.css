@@ -1608,3 +1608,10 @@ button.edge-btn { border: 0; background: none; padding: 0; cursor: pointer; font
 
 /* Главная: веб-сервер лежит. Текст, кнопка и ссылка встают в ряд, а на узком экране — друг под другом. */
 .web-down { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+
+/* Изоляция: проект из главного сайта и сайтов в его папке занимает свою строку, вложенные раскрываются */
+.iso-proj { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 7px 12px; min-width: 0; }
+.iso-proj details { flex: 1 1 260px; min-width: 0; }
+.iso-proj summary { cursor: pointer; color: var(--muted); font-size: .85rem; padding: 3px 0; }
+.iso-proj details .iso-chips { margin-top: 8px; }
+.iso-chips a.in { color: var(--muted); }

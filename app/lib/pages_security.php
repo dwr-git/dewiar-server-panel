@@ -87,9 +87,11 @@ function page_security(): void
 /** Сколько сайтов делят пользователя с другими; сколько открытых каталогов можно закрыть кнопкой; сколько открытых у чужих сайтов. */
 function iso_counts(array $iso): array
 {
-    $shared = 0;
+    $shared = 0; // сколько разных проектов делят пользователя с другими; сайт в папке другого сайта — тот же проект
+    $sharedSites = 0;
     foreach ($iso['groups'] ?? [] as $g) {
-        $shared += count($g['sites']);
+        $shared += count($g['projects'] ?? $g['sites']);
+        $sharedSites += count($g['sites']);
     }
     $own = 0;
     $other = 0;
@@ -98,7 +100,7 @@ function iso_counts(array $iso): array
             iso_fixable($s) ? $own++ : $other++;
         }
     }
-    return [$shared, $own, $other];
+    return [$shared, $own, $other, $sharedSites];
 }
 
 /** Каталог этого сайта панель может закрыть сама: сайт создан в ней и его отдаёт nginx. */
@@ -182,7 +184,7 @@ function page_security_iso(): void
     $cls = ($shared || $openOwn) ? 'warn' : 'ok';
     echo '<section class="panel iso-sum"><div class="iso-nums">'
         . '<div><b>' . count($sites) . '</b><span>' . plural_ru(count($sites), 'сайт', 'сайта', 'сайтов') . ' со своими файлами</span></div>'
-        . '<div class="' . ($shared ? 'warn' : 'ok') . '"><b>' . $shared . '</b><span>делят пользователя с другими</span></div>'
+        . '<div class="' . ($shared ? 'warn' : 'ok') . '"><b>' . $shared . '</b><span>' . plural_ru($shared, 'проект делит', 'проекта делят', 'проектов делят') . ' пользователя с другими</span></div>'
         . '<div class="' . ($open ? 'warn' : 'ok') . '"><b>' . count($open) . '</b><span>' . plural_ru(count($open), 'каталог открыт', 'каталога открыты', 'каталогов открыто') . ' соседям</span></div>'
         . '<div class="ok"><b>' . count($fine) . '</b><span>отделены полностью</span></div></div>'
         . '<p class="muted">Сайты сервера работают в одной системе и отделены друг от друга правами пользователей. Если один сайт взломают, эти права решают, доберутся ли до остальных. '
@@ -190,12 +192,30 @@ function page_security_iso(): void
 
     if ($iso['groups']) {
         echo '<section class="panel"><h2>Сайты с общим пользователем</h2><p class="muted">Файлы этих сайтов принадлежат одному пользователю системы. Между ними стены нет: '
-            . 'взлом любого сайта группы открывает файлы всех остальных. Кнопкой это не исправить: чтобы развести сайты по разным пользователям, нужно менять владельцев файлов и настройки каждого сайта.</p><div class="rm-list">';
+            . 'взлом любого сайта группы открывает файлы всех остальных. Кнопкой это не исправить: чтобы развести сайты по разным пользователям, нужно менять владельцев файлов и настройки каждого сайта. '
+            . 'Сайт, который лежит в папке другого сайта, считается одним проектом с ним: файлы у них общие по замыслу, и разделять их незачем.</p><div class="rm-list">';
         foreach ($iso['groups'] as $g) {
             $n = count($g['sites']);
-            echo '<div class="rm-item"><div class="rm-who"><b class="mono">' . e($g['user']) . '</b><span class="muted">' . $n . ' ' . plural_ru($n, 'сайт', 'сайта', 'сайтов') . '</span></div><div class="iso-chips">';
-            foreach ($g['sites'] as $d) {
-                echo '<a href="?p=site&amp;d=' . e(urlencode($d)) . '">' . e($d) . '</a>';
+            $pr = $g['projects'] ?? array_map(function ($d) {
+                return ['site' => $d, 'inner' => []];
+            }, $g['sites']);
+            $np = count($pr);
+            echo '<div class="rm-item"><div class="rm-who"><b class="mono">' . e($g['user']) . '</b><span class="muted">' . $np . ' ' . plural_ru($np, 'проект', 'проекта', 'проектов')
+                . ($n > $np ? ' · ' . $n . ' ' . plural_ru($n, 'сайт', 'сайта', 'сайтов') : '') . '</span></div><div class="iso-chips">';
+            foreach ($pr as $x) {
+                $link = function (string $d, string $cls = ''): string {
+                    return '<a' . ($cls !== '' ? ' class="' . $cls . '"' : '') . ' href="?p=site&amp;d=' . e(urlencode($d)) . '">' . e($d) . '</a>';
+                };
+                if (!$x['inner']) {
+                    echo $link($x['site']);
+                    continue;
+                }
+                $k = count($x['inner']);
+                echo '<div class="iso-proj">' . $link($x['site']) . '<details><summary>и ' . $k . ' ' . plural_ru($k, 'сайт', 'сайта', 'сайтов') . ' в его папке</summary><div class="iso-chips">';
+                foreach ($x['inner'] as $d) {
+                    echo $link($d, 'in');
+                }
+                echo '</div></details></div>';
             }
             echo '</div></div>';
         }
@@ -456,11 +476,12 @@ function sec_checks(array $a, array $vuln, array $iso = []): array
         $a['reboot'] ? 'Установлено обновление ядра или системных библиотек. Оно начнёт действовать после перезагрузки сервера.' : 'Не требуется.',
         $a['reboot'] ? '<a class="btn" href="?p=services">К перезагрузке</a>' : '', 'reboot'];
     if (!empty($iso['sites'])) { // насколько сайты отделены друг от друга
-        [$shared, $openOwn, $openOther] = iso_counts($iso);
+        [$shared, $openOwn, $openOther, $sharedSites] = iso_counts($iso);
         $more = '<a class="btn" href="?p=security&amp;t=iso">Подробнее</a>';
         if ($shared || $openOwn) {
             $c[] = ['warn', 'Сайты отделены друг от друга',
-                ($shared ? 'Одного пользователя системы делят ' . $shared . ' ' . plural_ru($shared, 'сайт', 'сайта', 'сайтов') . ': взлом одного открывает файлы остальных. ' : '')
+                ($shared ? 'Одного пользователя системы делят ' . $shared . ' ' . plural_ru($shared, 'отдельный проект', 'отдельных проекта', 'отдельных проектов')
+                    . ($sharedSites > $shared ? ' (всего сайтов в них: ' . $sharedSites . '; сайты в папке другого сайта считаются вместе с ним)' : '') . ': взлом одного открывает файлы остальных. ' : '')
                 . ($openOwn ? 'Каталог открыт соседним сайтам: ' . $openOwn . ' ' . plural_ru($openOwn, 'сайт', 'сайта', 'сайтов') . ', это закрывается кнопкой.' : ''), $more, 'iso'];
         } elseif ($openOther) {
             $c[] = ['none', 'Сайты отделены друг от друга', 'У каждого сайта свой пользователь. Каталоги ' . $openOther . ' ' . plural_ru($openOther, 'сайта', 'сайтов', 'сайтов')
