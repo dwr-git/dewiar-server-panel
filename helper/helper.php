@@ -4499,17 +4499,20 @@ function mail_bounce_parse(string $body): array
         return $r;
     }
     $r['bounce'] = true;
-    if (preg_match('/address(?:\(es\))? failed:[ \t]*\r?\n(.*?)(?:\r?\n-{4,}|\z)/s', $body, $m)) {
+    // блок с адресами кончается строкой-разделителем: «------ This is a copy…» в простом возврате или «--граница» в составном
+    if (preg_match('/address(?:\(es\))? failed:[ \t]*\r?\n(.*?)(?=\r?\n--|\z)/s', $body, $m)) {
         foreach (preg_split('/\r?\n[ \t]*\r?\n/', trim($m[1], "\r\n")) as $blk) {
             $ls = array_values(array_filter(array_map('trim', explode("\n", $blk)), 'strlen'));
-            if ($ls && preg_match('/^\S+$/', $ls[0])) {
+            if ($ls && preg_match('/^[^\s@]+@\S+$|^[A-Za-z0-9._-]+$/', $ls[0])) {
                 $r['failed'][] = ['addr' => mb_substr($ls[0], 0, 120), 'why' => mb_substr(implode(' ', array_slice($ls, 1)), 0, 400)];
             }
         }
     }
-    if (preg_match('/^-{4,} This is a copy of the message.*$/m', $body, $mm, PREG_OFFSET_CAPTURE)) {
+    // исходное письмо: после строки «This is a copy of the message» или в части «message/rfc822» составного возврата
+    if (preg_match('/^-{4,} This is a copy of the message.*$|^Content-type:\s*(?:message\/rfc822|text\/rfc822-headers)[^\n]*$/mi', $body, $mm, PREG_OFFSET_CAPTURE)) {
         $orig = ltrim(substr($body, $mm[0][1] + strlen($mm[0][0])), "\r\n");
         [$head, $text] = array_pad(preg_split('/\r?\n\r?\n/', $orig, 2), 2, '');
+        $text = (string) preg_replace('/\r?\n--\S+--\s*\z/', '', (string) $text); // закрывающая граница составного письма
         $head = (string) preg_replace('/\r?\n[ \t]+/', ' ', $head); // заголовок, перенесённый на несколько строк
         foreach (['subject' => 'Subject', 'from' => 'From', 'to' => 'To'] as $k => $h) {
             if (preg_match('/^' . $h . ':[ \t]*(.*)$/mi', $head, $x)) {
@@ -4526,7 +4529,7 @@ function mail_bounce_parse(string $body): array
             $r['user'] = $r['user'] !== '' ? $r['user'] : $x[1];
             $r['cron'] = $x[2];
         }
-        $r['excerpt'] = mb_substr(trim((string) $text), 0, 500);
+        $r['excerpt'] = mb_substr(trim((string) $text), 0, 600);
     }
     return $r;
 }
@@ -4594,7 +4597,8 @@ function mail_dissect(string $queue, string $exim): array
             $key = md5($rcpt . '|' . $src . '|' . $b['user'] . '|' . $b['cron'] . '|' . $b['script'] . '|' . $subjKey . '|' . $dom . '|' . preg_replace('/\d+/', '#', $f['why']));
             if (!isset($groups[$key])) {
                 $groups[$key] = ['rcpt' => $rcpt, 'total' => count($ids), 'n' => 0, 'bounce' => $b['bounce'], 'src' => $src, 'user' => $b['user'], 'cron' => mb_substr($b['cron'], 0, 300),
-                    'script' => $b['script'], 'subject' => $b['subject'], 'from' => $b['from'], 'to' => [], 'why' => $f['why'], 'why_ru' => mail_why_ru($f['why']), 'id' => $id];
+                    'script' => $b['script'], 'subject' => $b['subject'], 'from' => $b['from'], 'to' => [], 'why' => $f['why'], 'why_ru' => mail_why_ru($f['why']), 'id' => $id,
+                    'output' => $b['cron'] !== '' ? scrub($b['excerpt']) : '']; // отчёт планировщика — это вывод задания; тексты остальных писем наружу не отдаются
             }
             $groups[$key]['n']++;
             $groups[$key]['id'] = $id;
