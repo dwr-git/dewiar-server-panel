@@ -863,9 +863,9 @@ function acme_config_roots(string $domain): array
 function ssl_acme_root(array $s, array $names): string
 {
     $root = rtrim((string) $s['root'], '/') ?: (string) $s['root'];
-    $cands = array_values(array_unique(array_merge(acme_config_roots((string) $s['domain']), [$root])));
+    $cands = array_values(array_filter(array_unique(array_merge(acme_config_roots((string) $s['domain']), [$root])), 'strlen'));
     if (count($cands) < 2) {
-        return (string) $s['root'];
+        return (string) ($cands[0] ?? $s['root']);
     }
     $ip = '127.0.0.1';
     foreach ((array) ($s['listens'] ?? []) as $l) { // nginx может слушать только один адрес сервера: спрашиваем именно его
@@ -896,7 +896,7 @@ function ssl_acme_root(array $s, array $names): string
             return $dir;
         }
     }
-    return (string) $s['root'];
+    return (string) ($s['root'] !== '' ? $s['root'] : $cands[0]); // у сайта без своего каталога остаётся каталог проверки из настроек
 }
 
 function ssl_reach_check(string $root, array $names): array
@@ -1002,7 +1002,15 @@ function ssl_issue(string $domain, bool $force): void
         $enable = true;
     }
     if (!$s['root'] || !is_dir($s['root'])) {
-        fail('Не найден каталог сайта (root): ' . ($s['root'] ?? '—'));
+        // У сайта нет каталога с файлами: он передаёт запросы приложению или только переадресует. Сертификат всё равно можно
+        // выпустить, если в его настройках nginx адрес проверки Let's Encrypt обслуживается из отдельного каталога (так делает FASTPANEL).
+        if (!array_filter(acme_config_roots($domain), 'is_dir')) {
+            fail("У сайта $domain нет каталога с файлами: он передаёт запросы приложению или только переадресует на другой адрес.\n"
+                . "В его настройках nginx нет и отдельного каталога для проверки Let's Encrypt, поэтому положить проверочный файл некуда.\n\n"
+                . "Если это старая копия настроек сайта, который уже обслуживается под другим именем (например, вариант с www), отдельный сертификат ему не нужен: посмотрите срок у основного сайта.\n"
+                . "Иначе нажмите «Объяснить с ИИ»: помощник покажет настройки сайта и подскажет, как добавить адрес проверки.");
+        }
+        $s['root'] = '';
     }
     $names = [];
     foreach ($s['names'] as $nm) {
